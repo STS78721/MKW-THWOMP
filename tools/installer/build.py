@@ -54,13 +54,53 @@ def sdl_static() -> Path:
     return prefix
 
 
-def compile_stub(sdl: Path) -> Path:
+def compile_stub(sdl: Path, ver_s: str = "") -> Path:
     OUT.mkdir(parents=True, exist_ok=True)
     imgui = ROOT / "runtime/third_party/imgui"
     rc = OUT / "setup.rc"
     ico = OUT / "setup.ico"
+    ver = ver_s or version()
+    import re
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)([a-z]?)", ver)
+    if m:
+        nums = [int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                (ord(m.group(4)) - ord("a") + 1) if m.group(4) else 0]
+    else:
+        nums = [int(x) for x in re.findall(r"\d+", ver)[:4]]
+        while len(nums) < 4:
+            nums.append(0)
+    ver_csv = ",".join(str(x) for x in nums[:4])
     run([sys.executable, ROOT / "tools/build/icon.py", ico])
-    rc.write_text('1 ICON "setup.ico"\n1 24 "setup.manifest"\n')
+    rc.write_text(
+        '#include <winver.h>\n'
+        '1 ICON "setup.ico"\n'
+        '1 24 "setup.manifest"\n'
+        'VS_VERSION_INFO VERSIONINFO\n'
+        f' FILEVERSION {ver_csv}\n'
+        f' PRODUCTVERSION {ver_csv}\n'
+        ' FILEOS VOS_NT_WINDOWS32\n'
+        ' FILETYPE VFT_APP\n'
+        'BEGIN\n'
+        '  BLOCK "StringFileInfo"\n'
+        '  BEGIN\n'
+        '    BLOCK "040904B0"\n'
+        '    BEGIN\n'
+        '      VALUE "CompanyName", "SteelTemple"\n'
+        '      VALUE "FileDescription", "SteelTemple MKW-THWOMP Setup Wizard"\n'
+        '      VALUE "InternalName", "MKW-THWOMP-Setup"\n'
+        '      VALUE "OriginalFilename", "SteelTemple-MKW-THWOMP-Setup.exe"\n'
+        '      VALUE "ProductName", "Mario Kart World PC (MKW-THWOMP)"\n'
+        f'      VALUE "FileVersion", "{ver}"\n'
+        f'      VALUE "ProductVersion", "{ver}"\n'
+        '    END\n'
+        '  END\n'
+        '  BLOCK "VarFileInfo"\n'
+        '  BEGIN\n'
+        '    VALUE "Translation", 0x409, 1200\n'
+        '  END\n'
+        'END\n',
+        encoding="utf-8",
+    )
     (OUT / "setup.manifest").write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
@@ -138,7 +178,7 @@ def main() -> None:
     ap.add_argument("--zips", action="store_true", help="also the release zips (Portable-StandAlone, Update)")
     ap.add_argument("--version", default="", help="the release shown by the setup and in Windows' apps (default: git describe)")
     a = ap.parse_args()
-    setup = pack(compile_stub(sdl_static()), a.level, a.version)
+    setup = pack(compile_stub(sdl_static(), a.version), a.level, a.version)
     if a.version:   # the release's name for it: SteelTemple-MKW-THWOMP-<ver>-Full-Setup-Wizard.exe
         named = OUT / f"SteelTemple-MKW-THWOMP-{a.version}-Full-Setup-Wizard.exe"
         named.write_bytes(setup.read_bytes())

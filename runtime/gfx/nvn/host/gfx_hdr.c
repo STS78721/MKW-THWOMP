@@ -55,12 +55,25 @@ int gfx_hdr_pick(const VkSurfaceFormatKHR *fmts, uint32_t n, VkSurfaceFormatKHR 
     uint32_t p = white > 0 && headroom > 1 ? (uint32_t)(white * headroom * NITS_SCRGB_ONE + 0.5f) : PEAK_DEFAULT;
     if (p > 10000) p = 10000;
     if (p < w) p = w;
+    // MKW's native HDR10 shoulder expands to 1.5x paper white; when a low-peak display (e.g. ~300 nits) has Windows
+    // SDR brightness set near peak (e.g. 240 nits), clamp reported paper white so highlights stay inside the display
+    // ceiling instead of clipping sunlit surfaces to neon yellow/cyan.
+    uint32_t w_orig = w;
+    if (found && p * 2u < w * 3u) {
+        w = (p * 2u) / 3u;
+        if (w < 80u) w = 80u;
+    }
     g_white = w, g_peak = p;
     static int logged = -1;
     if (logged != found) {
         logged = found;
-        if (found) rt_log("gfx: HDR10 output, peak %u nits, paper white %u (MKW_HDR %s)", p, w, g_cfg);
-        else if (!strcmp(g_cfg, "off")) rt_log("gfx: SDR output (MKW_HDR off)");
+        if (found) {
+            if (w != w_orig)
+                rt_log("gfx: HDR10 output, peak %u nits, paper white %u (clamped from %u to preserve 1.5x headroom, MKW_HDR %s)",
+                       p, w, w_orig, g_cfg);
+            else
+                rt_log("gfx: HDR10 output, peak %u nits, paper white %u (MKW_HDR %s)", p, w, g_cfg);
+        } else if (!strcmp(g_cfg, "off")) rt_log("gfx: SDR output (MKW_HDR off)");
         else if (sys == 0) rt_log("gfx: SDR output: the display is not in HDR");
         else rt_log("gfx: SDR output: the display offers no HDR10 format%s", vk_ctx()->has_colorspace ? "" :
                     " (no VK_EXT_swapchain_colorspace)");

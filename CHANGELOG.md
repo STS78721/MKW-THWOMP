@@ -6,7 +6,31 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.2.3c)
+(empty — next work after 0.2.3d)
+
+## MKW-THWOMP 0.2.3d
+
+MKW-THWOMP 0.2.3d
+
+Maintenance update fixing bright yellow/cyan HDR10 highlight clipping on low-peak HDR displays (e.g. 300-nit monitors) and embedding full Windows PE version metadata in the Setup Wizard executable to eliminate false-positive antivirus heuristics.
+
+■ Fixes
+
+- **Fixed bright yellow / cyan overexposure in HDR10 on low-peak displays (#9):** Added an automatic low-headroom paper-white clamp in `gfx_hdr.c` so `MKW_HDR=auto` preserves the 1.5× highlight shoulder Mario Kart World requires whenever Windows reports a display peak close to SDR paper white (for example, `302 nits` peak with `240 nits` paper white now clamps reported paper white to `201 nits`, preventing sunlit sand and sky from clipping to neon yellow/cyan while leaving normal 600–1000+ nit HDR displays untouched).
+- **Embedded Windows `VS_VERSION_INFO` metadata in `Full-Setup-Wizard.exe` (#6, #7):** Added complete `CompanyName`, `FileDescription`, `ProductName`, `FileVersion`, and `ProductVersion` version-info resources to the Setup Wizard stub in `tools/installer/build.py` to prevent blank-metadata false-positive antivirus flags.
+
+■ Improvements & Safety
+
+- No game-code ABI change (`mkwgame.id` unchanged) and no shader translator changes: existing installs upgrade in-place with no game rebuild or shader re-translation required.
+- Personal settings, dumps, shader caches, saves, and logs are never included in any release package.
+
+■ Update
+
+- From `0.2.3c`, `0.2.3b`, `0.2.3`, `0.2.2c`, `0.2.2b`, `0.2.2`, `0.2.1b`, `0.1.2`, or `0.1.1`: open the start screen (if **Show launcher on startup** is off, run `mkw.exe --launcher` or re-enable it in F1 → Menu). It offers **`0.2.3d`** and installs it automatically. You can also extract `SteelTemple-MKW-THWOMP-0.2.3d-Update.zip` over your game folder.
+- New install: run `SteelTemple-MKW-THWOMP-0.2.3d-Full-Setup-Wizard.exe`, then open the start screen, choose Game files, select your dump, press Set up, and press Play.
+- Portable: extract `SteelTemple-MKW-THWOMP-0.2.3d-Portable-StandAlone.zip` anywhere, run `mkw.exe`, and set up the same way.
+
+Your dump, saves, and personal settings stay on your PC.
 
 ## MKW-THWOMP 0.2.3c
 
