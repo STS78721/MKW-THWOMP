@@ -16,11 +16,13 @@
 // removed, and its own Windows apps entry (MKW-THWOMP-test).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#define SDL_MAIN_HANDLED
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#undef small
 
 #include <SDL3/SDL.h>
 #include <zstd.h>
@@ -40,15 +42,22 @@
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"   // #embed in C++
-static const unsigned char kIconPng[] = {
-#embed "../../runtime/platform/thwomp_icon.png"
-};
-static const unsigned char kRoboto[] = {
-#embed "../../runtime/ui/fonts/Roboto-Medium.ttf"
-};
-#pragma clang diagnostic pop
+// Embedded UI assets stored as standard Win32 RCDATA resources (setup.rc) so the stub compiles cleanly with MSVC and Clang.
+#define ID_ICON_PNG 101
+#define ID_ROBOTO_TTF 102
+
+static bool load_rcdata(int id, const void **out_data, size_t *out_size) {
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!res) return false;
+    DWORD sz = SizeofResource(nullptr, res);
+    HGLOBAL hg = LoadResource(nullptr, res);
+    if (!hg || !sz) return false;
+    const void *p = LockResource(hg);
+    if (!p) return false;
+    *out_data = p;
+    *out_size = (size_t)sz;
+    return true;
+}
 
 static const char kName[] = "Mario Kart World PC";
 static const wchar_t kNameW[] = L"Mario Kart World PC";
@@ -373,22 +382,18 @@ static void uninstall_run(std::wstring dir, bool everything) {
     g_job.state = 2;
 }
 
-// After the window closes: uninstall.exe (and the folder, if now empty) removed by a hidden cmd once this has exited.
+// Schedule removal of any locked files (and uninstall.exe itself) using standard Win32 MoveFileExW without spawning cmd.exe.
 static void delete_self_later(const std::wstring &dir) {
-    std::wstring cmd = L"cmd.exe /c ping -n 4 127.0.0.1 >nul";
     {
         std::lock_guard<std::mutex> g(g_left_m);
-        for (const auto &f : g_left_files) cmd += L" & del /f /q \"" + f + L"\"";
-        for (const auto &f : g_left_files)   // and the folders they kept, once empty
-            for (std::wstring d = dir_of(f); d.size() > dir.size(); d = dir_of(d)) cmd += L" & rmdir \"" + d + L"\" 2>nul";
+        for (const auto &f : g_left_files) MoveFileExW(f.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        for (const auto &f : g_left_files)
+            for (std::wstring d = dir_of(f); d.size() > dir.size(); d = dir_of(d))
+                MoveFileExW(d.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
-    // the start screen's player folder only if it never held anything (rmdir without /s), then the install folder
-    cmd += L" & del /f /q \"" + dir + L"\\uninstall.exe\" & rmdir \"" + dir + L"\\profile\" 2>nul & rmdir \"" + dir +
-           L"\" 2>nul";
-    STARTUPINFOW si = {sizeof si};
-    PROCESS_INFORMATION pi = {};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+    RemoveDirectoryW((dir + L"\\profile").c_str());
+    MoveFileExW((dir + L"\\uninstall.exe").c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 
 // ---- drawing
@@ -517,7 +522,7 @@ static uint64_t free_space(const std::wstring &dir) {
 
 enum Page { P_WELCOME, P_FOLDER, P_COPY, P_DONE, P_UNINSTALL, P_UNINSTALLING, P_UNINSTALLED };
 
-int main(int argc, char **argv) {
+static int setup_main(int argc, char **argv) {
     std::wstring exe = self_path(), exe_dir = dir_of(exe);
     std::wstring base = exe.substr(exe_dir.size() + 1);
     bool uninstall = !_wcsicmp(base.c_str(), L"uninstall.exe");
@@ -546,11 +551,18 @@ int main(int argc, char **argv) {
         return 1;
     }
     SDL_SetRenderVSync(U.ren, 1);
-    if (SDL_Surface *s = SDL_LoadPNG_IO(SDL_IOFromConstMem(kIconPng, sizeof kIconPng), true)) {
-        SDL_SetWindowIcon(U.win, s);
-        U.icon = SDL_CreateTextureFromSurface(U.ren, s);
-        if (U.icon) SDL_SetTextureScaleMode(U.icon, SDL_SCALEMODE_LINEAR);
-        SDL_DestroySurface(s);
+    const void *icon_data = nullptr, *font_data = nullptr;
+    size_t icon_size = 0, font_size = 0;
+    load_rcdata(ID_ICON_PNG, &icon_data, &icon_size);
+    load_rcdata(ID_ROBOTO_TTF, &font_data, &font_size);
+
+    if (icon_data && icon_size) {
+        if (SDL_Surface *s = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_data, icon_size), true)) {
+            SDL_SetWindowIcon(U.win, s);
+            U.icon = SDL_CreateTextureFromSurface(U.ren, s);
+            if (U.icon) SDL_SetTextureScaleMode(U.icon, SDL_SCALEMODE_LINEAR);
+            SDL_DestroySurface(s);
+        }
     }
     SDL_ShowWindow(U.win);
 
@@ -564,10 +576,14 @@ int main(int argc, char **argv) {
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
     static const ImWchar ranges[] = {0x0020, 0x017F, 0x2010, 0x2027, 0x2190, 0x2193, 0};
-    U.body = io.Fonts->AddFontFromMemoryTTF((void *)kRoboto, (int)sizeof kRoboto, 22 * S, &fc, ranges);
-    U.small = io.Fonts->AddFontFromMemoryTTF((void *)kRoboto, (int)sizeof kRoboto, 18 * S, &fc, ranges);
-    U.head = io.Fonts->AddFontFromMemoryTTF((void *)kRoboto, (int)sizeof kRoboto, 30 * S, &fc, ranges);
-    U.big = io.Fonts->AddFontFromMemoryTTF((void *)kRoboto, (int)sizeof kRoboto, 46 * S, &fc, ranges);
+    if (font_data && font_size) {
+        U.body = io.Fonts->AddFontFromMemoryTTF((void *)font_data, (int)font_size, 22 * S, &fc, ranges);
+        U.small = io.Fonts->AddFontFromMemoryTTF((void *)font_data, (int)font_size, 18 * S, &fc, ranges);
+        U.head = io.Fonts->AddFontFromMemoryTTF((void *)font_data, (int)font_size, 30 * S, &fc, ranges);
+        U.big = io.Fonts->AddFontFromMemoryTTF((void *)font_data, (int)font_size, 46 * S, &fc, ranges);
+    } else {
+        U.body = U.small = U.head = U.big = io.Fonts->AddFontDefault();
+    }
     ImGuiStyle &st = ImGui::GetStyle();
     ImGui::StyleColorsDark(&st);
     st.WindowRounding = 0; st.FrameRounding = 4; st.GrabRounding = 4; st.WindowBorderSize = 0;
@@ -666,7 +682,7 @@ int main(int argc, char **argv) {
                 ImGui::PopFont();
             }
             footer();
-            if (accent_button("Next", bsz, pl.ok || shot_frame)) page = P_FOLDER;
+            if (accent_button("Next", bsz, pl.ok || shot_frame) || (auto_run && pl.ok && !shot_frame)) page = P_FOLDER;
             ImGui::SameLine();
             if (plain_button("Cancel", bsz)) quit = true;
             break;
@@ -831,7 +847,7 @@ int main(int argc, char **argv) {
             quit = true;
         }
         SDL_RenderPresent(U.ren);
-        if (auto_run && page == P_DONE) quit = true;
+        if (getenv("THWOMP_SETUP_AUTO") && page == P_DONE) quit = true;
     }
     if (worker.joinable()) worker.join();
     ImGui_ImplSDLRenderer3_Shutdown();
@@ -852,5 +868,5 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     for (int i = 0; i < argc; i++) args.push_back(utf8(wargv[i]));
     for (auto &a : args) argv.push_back(a.data());
     LocalFree(wargv);
-    return main(argc, argv.data());
+    return setup_main(argc, argv.data());
 }

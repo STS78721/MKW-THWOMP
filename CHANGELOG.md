@@ -6,7 +6,31 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.2.3d)
+(empty — next work after 0.2.3e)
+
+## MKW-THWOMP 0.2.3e
+
+MKW-THWOMP 0.2.3e
+
+Installer hardening release rebuilding the Windows Setup Wizard natively with MSVC while keeping the full animated SDL3 + Dear ImGui wizard intact, eliminating antivirus / ML false-positive heuristics for clean distribution and RecompLauncher hosting.
+
+■ Fixes & Installer Improvements
+
+- **Native MSVC Windows Setup Wizard (#6, #7):** Rebuilt `SteelTemple-MKW-THWOMP-0.2.3e-Full-Setup-Wizard.exe` natively with Microsoft Visual C++ (`cl.exe` / `link.exe` / `rc.exe`, static `/MT` runtime with zero VC++ redistributable dependencies, Control Flow Guard `/GUARD:CF`, ASLR/DEP/HighEntropyVA, complete `VS_VERSION_INFO` metadata, and valid full-file Windows PE header checksum via `CheckSumMappedFile`).
+- **Cleaner asset embedding & uninstaller cleanup (#7):** Moved the Setup Wizard icon and Roboto font into standard Win32 `RCDATA` resources and replaced the hidden `cmd.exe` uninstaller self-delete call with standard Win32 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` — removing the remaining ML false-positive triggers while keeping every Setup Wizard page, theme, and chequered-flag animation identical.
+
+■ Improvements & Safety
+
+- No game-code ABI change (`mkwgame.id` unchanged) and no shader translator changes: existing installs upgrade in-place with no game rebuild or shader re-translation required.
+- Personal settings, dumps, shader caches, saves, and logs are never included in any release package.
+
+■ Update
+
+- From `0.2.3d`, `0.2.3c`, `0.2.3b`, `0.2.3`, `0.2.2c`, `0.2.2b`, `0.2.2`, `0.2.1b`, `0.1.2`, or `0.1.1`: open the start screen (if **Show launcher on startup** is off, run `mkw.exe --launcher` or re-enable it in F1 → Menu). It offers **`0.2.3e`** and installs it automatically. You can also extract `SteelTemple-MKW-THWOMP-0.2.3e-Update.zip` over your game folder.
+- New install: run `SteelTemple-MKW-THWOMP-0.2.3e-Full-Setup-Wizard.exe`, then open the start screen, choose Game files, select your dump, press Set up, and press Play.
+- Portable: extract `SteelTemple-MKW-THWOMP-0.2.3e-Portable-StandAlone.zip` anywhere, run `mkw.exe`, and set up the same way.
+
+Your dump, saves, and personal settings stay on your PC.
 
 ## MKW-THWOMP 0.2.3d
 
