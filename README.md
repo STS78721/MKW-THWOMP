@@ -40,13 +40,11 @@
 Every ARM64 instruction of the game is translated **ahead of time** into C and compiled on your PC into
 `mkwgame.dll`. No CPU emulation runs while you play.
 
-### 🎨 Shaders ready before you race
-All 11 604 of the game's shader programs are translated to SPIR-V **during setup**, and the pipelines are warmed
-once, so worlds don't pop in while you drive.
+### 🎨 Native Rust offline shaders (`0.3.0`)
+All **11,604** of the game's SM86 shaders are extracted, lowered, compiled, and SSA-optimized to **Vulkan 1.3 SPIR-V** 100% offline in **~4.3 seconds** by the bundled native Rust compiler (`st-recomp.exe`) — zero `glslc`, zero `nvdisasm` internet downloads, and `114 ms` warm pipeline prewarm.
 
-### 🏎️ 60 fps races
-NVN 2 reimplemented on **Vulkan 1.3** with device-local memory mirrors, asynchronous replay and GPU-timed reports:
-races hold 60 fps on current GPUs. FSR, NVIDIA DLSS and Frame Generation (2×–6×, Off by default) are there when you want more.
+### 🏎️ Locked 60 fps races & split-screen DLSS-G
+NVN 2 reimplemented on **Vulkan 1.3** with device-local memory mirrors, bit-exact `uvec4` UBOs, asynchronous multi-threaded split-screen replay, and GPU-timed reports. Includes FSR, NVIDIA DLSS Super Resolution & Multi-Frame Generation (**2×–6×**, including 2P–4P split-screen), NVIDIA Reflex, HDR10, and automatic AMD Adrenalin `26.11.2` non-sparse terrain fallback.
 
 </td>
 <td width="50%" valign="top">
@@ -80,7 +78,13 @@ buttons and keys. Local multiplayer, LAN play, mods and 20 menu languages.
 
 ## 🚀 Quick start
 
-**1. Build the runtime** (Windows, from this repository)
+### Option A — Prebuilt Windows Release (Recommended)
+
+1. Download **`SteelTemple-MKW-THWOMP-0.3.0-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.0-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
+2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0` or `1.8.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,604 shaders compile offline in ~4 seconds with the bundled Rust compiler).
+3. Click **Play**! Existing installs (`0.2.3e` and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.0-Update.zip` without recompiling `mkwgame.dll`.
+
+### Option B — Build from Source (Windows)
 
 ```bat
 uv run tools/build/windeps.py
@@ -88,18 +92,11 @@ uv run tools/build/build.py --dist --runtime-only --target windows
 uv run tools/build/dist.py --target windows
 ```
 
-This gives the player's folder in `build\dist\windows`: `mkw.exe`, its DLLs and the setup.
-
-**2. Set the game up from your dump** (copy that folder where you want the game first)
+This assembles the player folder in `build\dist\windows` (`mkw.exe`, DLLs, and `setup/` including `st-recomp.exe`). Run `mkw.exe` to set up and play, or run setup via CLI:
 
 ```bat
-setup\python\python.exe setup\src\tools\prepare\prepare.py --source D:\path\to\your\dump --game . --romfs link
+setup\python\python.exe -I setup\src\tools\prepare\prepare.py --source D:\path\to\your\dump --game . --romfs link
 ```
-
-The setup checks your dump, compiles the game code, translates the shaders and warms the pipelines once
-(about 5 minutes on an 8-core CPU).
-
-**3. Play**: run `mkw.exe`.
 
 ## 🖥️ Requirements
 
@@ -120,12 +117,12 @@ as an environment variable with the `MKW_` prefix (for example `MKW_MENU_THEME=d
 
 ```mermaid
 flowchart LR
-    A[Your dump<br/>exefs + romfs] --> B[recomp/<br/>ARM64 → C lifter]
-    B --> C[Generated C]
-    C --> D[zig cc<br/>on your PC]
-    D --> G[mkwgame.dll]
-    A --> F[sm86/<br/>SM86 shaders → SPIR-V]
-    E[runtime/<br/>NVN 2 on Vulkan,<br/>Switch 2 services, menu] --> H[mkw.exe 🏁]
+    A["Your dump (exefs + romfs / .nup)"] --> B["recomp/ (ARM64 -> C lifter)"]
+    B --> C["Generated C"]
+    C --> D["zig cc (on your PC)"]
+    D --> G["mkwgame.dll"]
+    A --> F["st-recomp.exe (Pure-Rust SM86 -> SSA SPIR-V)"]
+    E["runtime/ (NVN 2 on Vulkan 1.3, Switch 2 services, F1 menu)"] --> H["mkw.exe"]
     G --> H
     F --> H
 ```
@@ -133,8 +130,9 @@ flowchart LR
 - **CPU:** the game's ARM64 code is lifted to C ahead of time ([recomp/](recomp/README.md)). The runtime provides
   the kernel, the SDK by function name, file system, audio and input ([runtime/](runtime/README.md)).
 - **GPU:** the Switch 2's NVN 2 graphics API is reimplemented on **Vulkan 1.3**, including mesh shaders, sparse
-  textures, indirect draws and the game's GPU-driven culling.
-- **Shaders:** the game's SM86 binaries are translated to SPIR-V offline by [sm86/](sm86/README.md).
+  textures (with automatic non-sparse fallback on affected AMD drivers), indirect draws, and GPU-driven culling.
+- **Shaders (`0.3.0`):** all 11,604 SM86 shader programs are compiled and SSA-optimized directly to Vulkan 1.3 SPIR-V
+  offline in ~4.3 seconds by the bundled native Rust `st-recomp.exe` compiler (with [sm86/](sm86/README.md) retained as reference).
 
 Developer documentation: [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [docs/](docs/README.md) and the
 README in every folder.
