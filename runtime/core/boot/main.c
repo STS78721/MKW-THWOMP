@@ -114,7 +114,10 @@ const char *rt_log_path(void) {
 static void log_open(int game) {
     char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
     char *cut = NULL;
-    if (game && !plat_stderr_path(dir, sizeof dir) && *cfg_game_dir()) {
+    // Always write logs/mkw.log on game runs (even when a third-party launcher redirects stderr) unless MKW_NO_LOGFILE=1.
+    const char *no_log = cfg_get("MKW_NO_LOGFILE");
+    int disable_file = no_log && *no_log && atoi(no_log) != 0;
+    if (game && !disable_file && *cfg_game_dir()) {
         snprintf(dir, sizeof dir, "%s", cfg_game_dir());
         cut = dir + strlen(dir);
     }

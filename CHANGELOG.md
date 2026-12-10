@@ -6,7 +6,33 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.2.3e)
+(empty — next work after 0.3.0)
+
+## MKW-THWOMP 0.3.0
+
+MKW-THWOMP 0.3.0
+
+Major stability, performance, and setup-speed release introducing the native Rust offline SM86-to-SPIR-V shader compiler and SSA optimizer, fixing RTX 50-series mid-race GPU hangs, and resolving AMD Adrenalin 26.11.2 sparse terrain corruption and VRAM OOM errors.
+
+■ Major Updates & Fixes
+
+- **Native Rust offline SM86 shader compiler & SSA optimizer (`st-recomp.exe`, #12):** Replaces `glslc`, the Python shader translator, and the NVIDIA `nvdisasm` internet download during setup. All 11,604 Mario Kart World shaders now extract, lower, compile, and optimize to Vulkan 1.3 SPIR-V offline in ~4.3 seconds (3,190+ shaders/s, 100% `spirv-val` clean), shrinking the Windows installer/portable packages by ~70 MB and cutting shader cache size by 31% (`571 MB -> 392 MB` SPIR-V, `105 MB -> 72 MB` driver pipeline cache, `114 ms` warm prewarm).
+- **Fixed NVIDIA Blackwell / `621.xx` mid-race GPU hangs & `instruction pointer invalid` device faults:** Replaced separate `flags: 2` read-only `CB{n}W` constant-buffer storage views with bit-exact branchless `uvec4[4096]` UBO loads and `OpSelect`, eliminating both mid-race GPU hangs in `960x540` passes and 50+ GiB of redundant 64 KiB scratch copies per race while restoring locked 60 FPS pacing and sub-10 ms Reflex latency.
+- **Fixed AMD Adrenalin 26.11.2 (RDNA3) neon terrain corruption & non-sparse OOM (#9):** Automatically disables Vulkan sparse images on affected AMD proprietary driver versions (`2.0.400+`, overrideable with `MKW_SPARSE_IMAGES=1`) and automatically caps `8192+` terrain arrays to `2048` (on discrete GPUs with >= 12 GiB VRAM) or `1024` (on < 12 GiB VRAM / iGPUs) whenever sparse images are off, eliminating `VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)` errors without losing terrain detail. Registered `TEX_MAX` (`MKW_TEX_MAX`) as a valid `mkw.ini` configuration key.
+- **Controller & logging reliability:** Disabled SDL3's GameInput backend so XInput controllers stay consistently detected without duplicate inputs, and enabled `logs/mkw.log` even when launched through third-party launchers (`NO_LOGFILE = 1` to disable).
+
+■ Improvements & Safety
+
+- **Fast in-place upgrade from `0.2.3e` and earlier:** `mkwgame.id` is unchanged, so existing installs skip the game-code C recompile and automatically re-translate shaders in ~4.3 seconds using the bundled native Rust compiler.
+- Personal settings, dumps, shader caches, saves, and logs are never included in any release package; clean installs always start on safe hardware-agnostic defaults.
+
+■ Update
+
+- From `0.2.3e`, `0.2.3d`, `0.2.3c`, `0.2.3b`, `0.2.3`, `0.2.2c`, `0.2.2b`, `0.2.2`, `0.2.1b`, `0.1.2`, or `0.1.1`: open the start screen (if **Show launcher on startup** is off, run `mkw.exe --launcher` or re-enable it in F1 -> Menu). It offers **`0.3.0`** and installs it automatically. You can also extract `SteelTemple-MKW-THWOMP-0.3.0-Update.zip` over your game folder.
+- New install: run `SteelTemple-MKW-THWOMP-0.3.0-Full-Setup-Wizard.exe`, then open the start screen, choose Game files, select your dump, press Set up, and press Play.
+- Portable: extract `SteelTemple-MKW-THWOMP-0.3.0-Portable-StandAlone.zip` anywhere, run `mkw.exe`, and set up the same way.
+
+Your dump, saves, and personal settings stay on your PC.
 
 ## MKW-THWOMP 0.2.3e
 

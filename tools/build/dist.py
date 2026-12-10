@@ -265,15 +265,23 @@ def main() -> None:
     unpack_top(got["zig"], setup / "zig")
     glslc = setup / "glslc"
     shutil.rmtree(glslc, ignore_errors=True)
-    for name in ("shaderc", "glslang", "spirv-tools", "libstdcxx", "libgcc", "vc14_runtime"):
-        if name in got:
-            unpack_conda(got[name], glslc)
+    st_recomp_env = os.environ.get("MKW_ST_RECOMP", "").strip()
+    st_recomp_src = Path(st_recomp_env) if st_recomp_env else Path(r"C:\Games\SteelTemple-RS\target\release\st-recomp.exe")
+    use_rust_shaders = args.target == "windows" and st_recomp_src.is_file()
+    if use_rust_shaders:
+        shutil.copy2(st_recomp_src, setup / "st-recomp.exe")
+        print(f"bundled native Rust shader compiler: {st_recomp_src} ({st_recomp_src.stat().st_size / 2**20:.1f} MiB)")
+    else:
+        for name in ("shaderc", "glslang", "spirv-tools", "libstdcxx", "libgcc", "vc14_runtime"):
+            if name in got:
+                unpack_conda(got[name], glslc)
+        if args.target == "windows":
+            # glslc.exe and the DLLs it loads, side by side (conda-forge's Library/bin)
+            lib_bin = glslc / "Library/bin"
+            for p in lib_bin.iterdir():
+                if p.suffix in (".exe", ".dll"):
+                    shutil.copy2(p, glslc / p.name)
     if args.target == "windows":
-        # glslc.exe and the DLLs it loads, side by side (conda-forge's Library/bin)
-        lib_bin = glslc / "Library/bin"
-        for p in lib_bin.iterdir():
-            if p.suffix in (".exe", ".dll"):
-                shutil.copy2(p, glslc / p.name)
         (setup / "lib").mkdir(exist_ok=True)
         shutil.copy2(ROOT / "build/obj-dist-win/libmkw.dll.a", setup / "lib/libmkw.dll.a")
         windows_crt(setup / "lib/crt")

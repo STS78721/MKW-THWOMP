@@ -303,14 +303,14 @@ def main() -> None:
             "romfs": f"copy {version.name}" if args.romfs == "copy" else f"link {romfs_src}",
             "generate": f"{build.game_id()} {version.name} {code_key(GENERATOR)}{with_mods}",
             "compile": f"{build.game_id()} {version.name} {args.target} {code_key(COMPILER)}{with_mods}",
-            "shaders": f"{version.name} {translator_key()}",
+            "shaders": f"{version.name} {translator_key(game)}",
             "warm": f"{build.game_id()} {version.name}",
         }
         migrate_keys(state, keys, {
             "romfs": f"{args.romfs} {romfs_src}",
             "generate": f"{build.game_id()} {exefs_src} {version.name} {code_key(GENERATOR)}",
             "compile": f"{build.game_id()} {exefs_src} {version.name} {args.target} {code_key(COMPILER)}",
-            "shaders": f"{exefs_src} {romfs_src} {translator_key()}",
+            "shaders": f"{exefs_src} {romfs_src} {translator_key(game)}",
             "warm": f"{build.game_id()} {romfs_src}",
         })  # fmt: skip
         regenerate_if_cleaned(state, keys, work)

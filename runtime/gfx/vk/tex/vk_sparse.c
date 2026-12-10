@@ -147,11 +147,38 @@ static uint64_t budget(void) {
     return v;
 }
 
-static int on(void) {
-    static int v = -1;
-    if (v < 0) v = !(cfg_get("MKW_SPARSE_IMAGES") && !atoi(cfg_get("MKW_SPARSE_IMAGES")));   // default on
-    return v;
+static int sparse_on_cache = -1;
+
+int vk_sparse_enabled(void) {
+    if (sparse_on_cache >= 0) return sparse_on_cache;
+    const char *e = cfg_get("MKW_SPARSE_IMAGES");
+    if (e && *e) {
+        sparse_on_cache = atoi(e) != 0;
+        return sparse_on_cache;
+    }
+    VkCtx *c = vk_ctx();
+    if (!c || !c->phys) return 0;
+    VkPhysicalDeviceFeatures f;
+    vkGetPhysicalDeviceFeatures(c->phys, &f);
+    if (!f.sparseBinding || !f.sparseResidencyImage2D) {
+        sparse_on_cache = 0;
+        return 0;
+    }
+    // AMD Windows proprietary Adrenalin 26.10+ / 26.11.2 (LLPC driverVersion 2.0.400+, e.g. 2.0.416 raw 0x8001a0)
+    // corrupts sparse 2D array terrain textures into neon yellow/cyan on RDNA3 (#9). Auto-disable sparse images
+    // on affected AMD proprietary driver versions so tex_drop() caps 8192+ arrays cleanly without OOM or artifacts.
+    if (vk_caps.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY && c->props.driverVersion >= VK_MAKE_VERSION(2, 0, 400)) {
+        uint32_t dv = c->props.driverVersion;
+        rt_log("vk: sparse: disabled on AMD proprietary driver %u.%u.%u (set MKW_SPARSE_IMAGES=1 to force)",
+               VK_VERSION_MAJOR(dv), VK_VERSION_MINOR(dv), VK_VERSION_PATCH(dv));
+        sparse_on_cache = 0;
+        return 0;
+    }
+    sparse_on_cache = 1;
+    return 1;
 }
+
+static int on(void) { return vk_sparse_enabled(); }
 
 // Sparse memory in device-local memory, or when that is full or too small in any type req allows. An APU's own is a
 // 256 MiB carve-out on Windows, and the terrain's tiles found no memory and drew black (issue #63, Ryzen 7 5700G: 57
@@ -919,5 +946,6 @@ void vk_sparse_shutdown(void) {
     n_slots = n_failed = n_binds = n_images = n_blocks = n_over = n_written = n_tail_writes = n_host_blocks = 0;
     memset(lanes, 0, sizeof lanes);
     lane_at = 0;
+    sparse_on_cache = -1;
     plat_mutex_unlock(&sp_lock);
 }

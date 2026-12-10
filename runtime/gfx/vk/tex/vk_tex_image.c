@@ -29,8 +29,27 @@ static uint32_t tex_drop(VkImageType type, uint32_t w, uint32_t h, uint32_t leve
     if (limit < 0) {
         const char *e = cfg_get("MKW_TEX_MAX");
         VkCtx *c = vk_ctx();
-        limit = e && *e ? atoll(e) : c && c->props.vendorID == 0x5143 ? 1024 : 0;
-        if (limit > 0) rt_log("vk: textures of 8192 texels or more cut to %lld (MKW_TEX_MAX)", (long long)limit);
+        const char *why = "MKW_TEX_MAX";
+        if (e && *e) {
+            limit = atoll(e);
+        } else if (c && c->props.vendorID == 0x5143) {
+            limit = 1024;
+            why = "Adreno default";
+        } else if (!vk_sparse_enabled()) {
+            uint64_t vram_mib = 0;
+            if (c) {
+                for (uint32_t hi = 0; hi < c->mem_props.memoryHeapCount; hi++)
+                    if (c->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT &&
+                        c->mem_props.memoryHeaps[hi].size > vram_mib)
+                        vram_mib = c->mem_props.memoryHeaps[hi].size;
+                vram_mib >>= 20;
+            }
+            limit = c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && vram_mib >= 12288 ? 2048 : 1024;
+            why = "non-sparse fallback";
+        } else {
+            limit = 0;
+        }
+        if (limit > 0) rt_log("vk: textures of 8192 texels or more cut to %lld (%s)", (long long)limit, why);
     }
     uint32_t side = w > h ? w : h, drop = 0;
     if (limit <= 0 || type != VK_IMAGE_TYPE_2D || samples > 1 || side < 8192) return 0;

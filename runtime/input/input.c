@@ -181,6 +181,9 @@ void input_configure_sdl_hints(void) {
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", prio);
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_WGI, "0", prio);
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_DIRECTINPUT, "0", prio);
+#ifdef SDL_HINT_JOYSTICK_GAMEINPUT
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_GAMEINPUT, "0", prio);
+#endif
     SDL_SetHintWithPriority(SDL_HINT_XINPUT_ENABLED, "1", prio);
     static int logged;
     if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))

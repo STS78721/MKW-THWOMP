@@ -390,6 +390,7 @@ int vk_mem_virt_phys(uint64_t addr, uint64_t *phys);   // virtual pool page at a
 // and the wait and signal of that submission on the sparse order timeline.
 void vk_texture_report(uint64_t addr);   // MKW_CTL "tex ADDR": textures over addr (vk_texture.c)
 typedef struct { uint32_t first; VkImageAspectFlags aspect; VkDeviceSize zero_bytes; } VkSparseTail;
+int vk_sparse_enabled(void);   // 1: Vulkan sparse images are active on this device/driver (MKW_SPARSE_IMAGES)
 int vk_sparse_create(const VkImageCreateInfo *ci, const nvn_texdesc *d, uint64_t addr, uint64_t size, VkImage *img,
                      VkSparseTail *tail);
 void vk_sparse_shutdown(void);   // after textures, retired work and device idle; before the VMA allocator

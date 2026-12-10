@@ -6,19 +6,40 @@ Why apart: prepare.py holds the order of the steps and their keys; this step dri
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
-from machine import Failed, crt_spec, run, tool_env
+from machine import Failed, crt_spec, package_dir, run, tool_env
 
 ROOT = Path(__file__).resolve().parents[2]  # the repository, or the package's setup/src
 
 
-def translator_key() -> str:
-    """The shader step's key: every file the translation's output depends on (the translator, the decoder, extract.py
-    and translate.py), as translate.py's translator_hash minus the spec, which this step builds. With translate.py
-    alone, an update that changed only sm86/translate kept the old SPIR-V (#26: 0.1.7's translator fixes and the
-    position default never reached a set-up game)."""
+def rust_shader_tool(game: Path | None = None) -> Path | None:
+    """Bundled native Rust SM86->SPIR-V compiler (setup/st-recomp.exe), when present."""
+    exe_name = "st-recomp.exe" if os.name == "nt" else "st-recomp"
+    override = os.environ.get("MKW_ST_RECOMP", "").strip()
+    if override and Path(override).is_file():
+        return Path(override)
+    cands = [ROOT.parent / exe_name]
+    if game is not None:
+        cands.insert(0, package_dir(game) / exe_name)
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def translator_key(game: Path | None = None) -> str:
+    """The shader step's key: hashes the bundled native Rust shader compiler when present, else every Python
+    translator/decoder file so updates that change shader output always re-translate cleanly."""
+    tool = rust_shader_tool(game)
+    if tool is not None:
+        h = hashlib.sha256()
+        with tool.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return "rust-" + h.hexdigest()[:16]
     h = hashlib.sha256()
     files = sorted((ROOT / "sm86/translate").rglob("*.py")) + sorted((ROOT / "sm86/decode").rglob("*.py"))
     for f in [*files, ROOT / "tools/shaders/extract.py", ROOT / "tools/shaders/translate.py"]:
@@ -43,6 +64,29 @@ def spec_command(game: Path, work: Path, cc: list[str], crt: Path | None) -> lis
 
 
 def shaders(exefs: Path, romfs: Path, game: Path, work: Path, glslc: str, jobs: int, cc: list[str]) -> None:
+    tool = rust_shader_tool(game)
+    if tool is not None:
+        out_dir = game / "spirv"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run(
+            [
+                str(tool),
+                "mkw-shaders",
+                "--romfs",
+                str(romfs),
+                "--exefs",
+                str(exefs),
+                "--out",
+                str(out_dir),
+                "--jobs",
+                str(jobs),
+                "--progress",
+            ],
+            progress_prefix="progress",
+        )
+        # Drop any stale pipeline-cache.bin compiled from older shaders so the GPU driver builds compact fresh caches.
+        (game / "pipeline-cache.bin").unlink(missing_ok=True)
+        return
     spec = sm86_spec(game, work, cc)
     sh = work / "shaders"
     run([sys.executable, str(ROOT / "tools/shaders/extract.py"), "--romfs", str(romfs), "--exefs", str(exefs),
