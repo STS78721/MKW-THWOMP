@@ -6,7 +6,31 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.3.0)
+(empty — next work after 0.3.1)
+
+## MKW-THWOMP 0.3.1
+
+MKW-THWOMP 0.3.1
+
+Hotfix release resolving the immediate startup crash on AMD Radeon GPUs (and GPUs without native `VK_EXT_mesh_shader`) introduced in `0.3.0` by adding Pure-Rust compute-shader task/mesh lowering (`.cs.spv`) and automatic stale shader cleanup during in-place upgrades.
+
+■ Fixes
+
+- **Fixed immediate startup crash on AMD GPUs (`amdvlk64.dll` / `MKW_MESH_COMPUTE`, #9):** On AMD Radeon GPUs (RDNA2/RDNA3/RDNA4 on Windows and Linux RADV) as well as older GPUs without `VK_EXT_mesh_shader`, MKW-THWOMP runs Task and Mesh stages through Vulkan compute passes (`MKW_MESH_COMPUTE`). In `0.3.0`, the new native Rust shader compiler (`st-recomp.exe`) emitted native `.spv` mesh shaders and `.res.json` layouts but did not emit the 26 compute-form `.cs.spv` shaders — leaving stale `0.2.3e` `.cs.spv` files on upgraded installs (causing a descriptor binding mismatch crash inside `amdvlk64.dll`) and missing `.cs.spv` files on fresh AMD installs. `st-recomp.exe` now natively emits all 26 `PhysicalStorageBuffer64` compute-form Task/Mesh `.cs.spv` shaders (100% `spirv-val` clean, matching `.res.json` bindings 1:1) alongside all 11,604 standard shaders in ~6.5 seconds.
+- **Clean shader cache purge on upgrades (`shaderstep.py`, #9):** Setup now clears stale `.spv`, `.cs.spv`, `.res.json`, `.glsl`, `.done`, and `.result` files in `spirv/` before running `st-recomp.exe`, guaranteeing that in-place upgrades from `0.2.3e` or `0.3.0` never mix shader artifacts from older pipelines.
+
+■ Improvements & Safety
+
+- **Fast in-place upgrade from `0.3.0`, `0.2.3e`, and earlier:** `mkwgame.id` is unchanged, so existing installs skip the C recompile and automatically regenerate the clean shader set (including all 26 `.cs.spv` compute-mesh shaders) in ~6.5 seconds on first launch.
+- Personal settings, dumps, shader caches, saves, and logs are never included in any release package; clean installs always start on safe hardware-agnostic defaults.
+
+■ Update
+
+- From `0.3.0`, `0.2.3e`, `0.2.3d`, `0.2.3c`, `0.2.3b`, `0.2.3`, `0.2.2c`, `0.2.2b`, `0.2.2`, `0.2.1b`, `0.1.2`, or `0.1.1`: open the start screen (if **Show launcher on startup** is off, run `mkw.exe --launcher` or re-enable it in F1 -> Menu). It offers **`0.3.1`** and installs it automatically. You can also extract `SteelTemple-MKW-THWOMP-0.3.1-Update.zip` over your game folder.
+- New install: run `SteelTemple-MKW-THWOMP-0.3.1-Full-Setup-Wizard.exe`, then open the start screen, choose Game files, select your dump, press Set up, and press Play.
+- Portable: extract `SteelTemple-MKW-THWOMP-0.3.1-Portable-StandAlone.zip` anywhere, run `mkw.exe`, and set up the same way.
+
+Your dump, saves, and personal settings stay on your PC.
 
 ## MKW-THWOMP 0.3.0
 

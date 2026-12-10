@@ -68,6 +68,11 @@ def shaders(exefs: Path, romfs: Path, game: Path, work: Path, glslc: str, jobs: 
     if tool is not None:
         out_dir = game / "spirv"
         out_dir.mkdir(parents=True, exist_ok=True)
+        # Purge stale artifacts from older shader pipelines (especially legacy .cs.spv / .cs.glsl / .done / .result)
+        # so an in-place upgrade never mixes old compute-form SPIR-V with newly generated .res.json reflection layouts.
+        for pattern in ("*.spv", "*.res.json", "*.glsl", "*.done", "*.result", "*.tsv"):
+            for old in out_dir.glob(pattern):
+                old.unlink(missing_ok=True)
         run(
             [
                 str(tool),

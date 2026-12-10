@@ -11,7 +11,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-requirements)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-under-the-hood)
 [![Game version](https://img.shields.io/badge/game-1.0.0%20%7C%201.8.0-E60012?style=for-the-badge)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.3.0-E60012?style=for-the-badge)](#-quick-start)
+[![Release](https://img.shields.io/badge/release-0.3.1-E60012?style=for-the-badge)](#-quick-start)
 [![Status](https://img.shields.io/badge/status-races%20at%2060%20fps-2ea44f?style=for-the-badge)](#-status)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](#-credits--licence)
 
@@ -40,8 +40,8 @@
 Every ARM64 instruction of the game is translated **ahead of time** into C and compiled on your PC into
 `mkwgame.dll`. No CPU emulation runs while you play.
 
-### 🎨 Native Rust offline shaders (`0.3.0`)
-All **11,604** of the game's SM86 shaders are extracted, lowered, compiled, and SSA-optimized to **Vulkan 1.3 SPIR-V** 100% offline in **~4.3 seconds** by the bundled native Rust compiler (`st-recomp.exe`) — zero `glslc`, zero `nvdisasm` internet downloads, and `114 ms` warm pipeline prewarm.
+### 🎨 Native Rust offline shaders (`0.3.1`)
+All **11,604** of the game's SM86 shaders — plus all **26** `PhysicalStorageBuffer64` compute-fallback Task/Mesh `.cs.spv` shaders for AMD Radeon & non-mesh-shader GPUs — are extracted, lowered, compiled, and SSA-optimized to **Vulkan 1.3 SPIR-V** 100% offline in **~6.5 seconds** by the bundled native Rust compiler (`st-recomp.exe`) — zero `glslc`, zero `nvdisasm` internet downloads, and `114 ms` warm pipeline prewarm.
 
 ### 🏎️ Locked 60 fps races & split-screen DLSS-G
 NVN 2 reimplemented on **Vulkan 1.3** with device-local memory mirrors, bit-exact `uvec4` UBOs, asynchronous multi-threaded split-screen replay, and GPU-timed reports. Includes FSR, NVIDIA DLSS Super Resolution & Multi-Frame Generation (**2×–6×**, including 2P–4P split-screen), NVIDIA Reflex, HDR10, and automatic AMD Adrenalin `26.11.2` non-sparse terrain fallback.
@@ -80,9 +80,9 @@ buttons and keys. Local multiplayer, LAN play, mods and 20 menu languages.
 
 ### Option A — Prebuilt Windows Release (Recommended)
 
-1. Download **`SteelTemple-MKW-THWOMP-0.3.0-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.0-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
-2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0` or `1.8.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,604 shaders compile offline in ~4 seconds with the bundled Rust compiler).
-3. Click **Play**! Existing installs (`0.2.3e` and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.0-Update.zip` without recompiling `mkwgame.dll`.
+1. Download **`SteelTemple-MKW-THWOMP-0.3.1-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.1-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
+2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0` or `1.8.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,604 shaders + 26 AMD/compute-mesh `.cs.spv` variants compile offline in ~6.5 seconds with the bundled Rust compiler).
+3. Click **Play**! Existing installs (`0.3.0`, `0.2.3e`, and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.1-Update.zip` without recompiling `mkwgame.dll`.
 
 ### Option B — Build from Source (Windows)
 
@@ -131,8 +131,7 @@ flowchart LR
   the kernel, the SDK by function name, file system, audio and input ([runtime/](runtime/README.md)).
 - **GPU:** the Switch 2's NVN 2 graphics API is reimplemented on **Vulkan 1.3**, including mesh shaders, sparse
   textures (with automatic non-sparse fallback on affected AMD drivers), indirect draws, and GPU-driven culling.
-- **Shaders (`0.3.0`):** all 11,604 SM86 shader programs are compiled and SSA-optimized directly to Vulkan 1.3 SPIR-V
-  offline in ~4.3 seconds by the bundled native Rust `st-recomp.exe` compiler (with [sm86/](sm86/README.md) retained as reference).
+- **Shaders (`0.3.1`):** all 11,604 SM86 shader programs (including all 26 `PhysicalStorageBuffer64` compute-fallback Task/Mesh `.cs.spv` shaders for AMD and non-mesh-shader GPUs) are compiled and SSA-optimized directly to Vulkan 1.3 SPIR-V offline in ~6.5 seconds by the bundled native Rust `st-recomp.exe` compiler (with [sm86/](sm86/README.md) retained as reference).
 
 Developer documentation: [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [docs/](docs/README.md) and the
 README in every folder.

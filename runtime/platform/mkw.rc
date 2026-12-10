@@ -6,8 +6,8 @@
 /* THWOMP: the name Windows shows in the file's Properties, the taskbar and Task Manager */
 #include <winver.h>
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,3,1,0
+PRODUCTVERSION 0,3,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -20,8 +20,8 @@ BEGIN
             VALUE "ProductName", "Mario Kart World PC"
             VALUE "InternalName", "mkw"
             VALUE "OriginalFilename", "mkw.exe"
-            VALUE "FileVersion", "0.3.0"
-            VALUE "ProductVersion", "0.3.0"
+            VALUE "FileVersion", "0.3.1"
+            VALUE "ProductVersion", "0.3.1"
         END
     END
     BLOCK "VarFileInfo"
