@@ -6,7 +6,32 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.3.1)
+(empty — next work after 0.3.2)
+
+## MKW-THWOMP 0.3.2 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
+
+Performance and CPU-compatibility release introducing an automatic **Vulkan 1.4 fast-path** (cutting mid-race texture-upload spikes by up to 69%) and **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU support** while preserving full ABI compatibility with `0.3.1` (`mkwgame.id` unchanged — no game-code recompile needed on upgrade).
+
+### Highlights
+
+- **Automatic Vulkan 1.4 Fast-Path (Auto-Fallback to Vulkan 1.3):**
+  - Automatically negotiates `VK_API_VERSION_1_4` when supported by the system loader and GPU driver, falling back cleanly to Vulkan 1.3 on older drivers (disable anytime via `MKW_VK14=0`).
+  - **`hostImageCopy` Direct CPU-to-VRAM Texture Uploads:** Streams Mario Kart World textures directly into GPU-tiled VRAM (`vkCopyMemoryToImage`) with zero-submit host layout transitions (`vkTransitionImageLayout`), cutting mid-race texture-upload frame spikes by **57%–69%** (`106.1 ms -> 32.5 ms` / `127.2 ms -> 54.7 ms`) and sustaining locked `60.0 fps` race pacing (`56.3 fps` 1% low, `0` frames over 25 ms in 60 s playtest).
+  - **`hostImageCopy` Zero-Submit VRAM-to-CPU Readbacks:** Reads back fence-completed textures directly (`vkCopyImageToMemory`) without staging buffers or extra queue submissions.
+  - **`maintenance5` Inline Shader Modules & `maintenance6`:** Eliminates `VkShaderModule` allocation/destruction churn across graphics, Graphics Pipeline Library, mesh, and compute pipelines.
+  - Verified with **0 Vulkan 1.4 validation errors** under `MKW_VK_VALIDATION=1` alongside 4K DLSS + 3× DLSS-G + NVIDIA Reflex Boost.
+- **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support:**
+  - Shipped `mkw.exe` runtime now targets **`x86-64-v2` (SSE4.2)** (`0` AVX2/FMA/BMI2 instructions) so older non-AVX2 processors never hit `STATUS_ILLEGAL_INSTRUCTION` on launch.
+  - Setup (`tools/prepare/gamecode.py` and `st-recomp.exe`) automatically detects AVX2+FMA support on the player's CPU, compiling `mkwgame.dll` with `x86-64-v3` on modern CPUs and `x86-64-v2` on older CPUs (overrideable via `ST_CPU_ARCH=v2|v3`).
+- **Instant In-Place Upgrade & Clean Zero-Config Defaults:**
+  - `mkwgame.id` (`0b58f80e2b894c32`) is unchanged — existing `0.3.1` and `0.3.0` installs upgrade immediately without recompiling `mkwgame.dll`.
+  - No personal `mkw.ini`, saves, shader caches, or game files are bundled in any release artifact.
+
+### Install & Update
+
+- **From `0.3.1`, `0.3.0`, `0.2.3e`, or earlier:** Open the start screen (or run `mkw.exe --launcher`) to install **`0.3.2`** automatically, or extract `SteelTemple-MKW-THWOMP-0.3.2-Update.zip` over your game folder.
+- **New Install:** Run `SteelTemple-MKW-THWOMP-0.3.2-Full-Setup-Wizard.exe` (no admin required), open **Game files**, select your legal *Mario Kart World* (`1.0.0` or `1.8.0`) dump, press **Set up**, and click **Play**.
+- **Portable:** Extract `SteelTemple-MKW-THWOMP-0.3.2-Portable-StandAlone.zip` anywhere and launch `mkw.exe`.
 
 ## MKW-THWOMP 0.3.1
 

@@ -237,6 +237,25 @@ static int usage_ok(const VkImageCreateInfo *ci) {
     return ok;
 }
 
+// Vulkan 1.4 synchronous host layout transition UNDEFINED -> GENERAL (zero GPU submit).
+int host_init_image(Tex *e) {
+    VkCtx *c = vk_ctx();
+    if (!e->host_copy || !c->has_host_image_copy || !c->transition_image_layout ||
+        !e->pub.mirrored || e->bound_to || e->sparse || e->f.depth || e->f.stencil)
+        return 0;
+    VkHostImageLayoutTransitionInfo tr = {
+        .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+        .image = e->pub.image,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .subresourceRange = {e->pub.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+    };
+    if (c->transition_image_layout(c->device, 1, &tr) != VK_SUCCESS)
+        return 0;
+    e->host_inited = 1;
+    return 1;
+}
+
 // UNDEFINED -> GENERAL; new depth / stencil images start cleared (LAS textures.c: the game copies depth
 // without stencil, and the stencil of those images must not be whatever the memory held).
 void init_image(Tex *e, VkCommandBuffer cb) {
@@ -573,8 +592,24 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         ci.usage = usage &= ~optional[i];
         if (optional[i] == VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) fb_usage = 0;
     }
+    int host_copy = 0;
+    if (c->has_host_image_copy && !ds && samples == 1 && !block_views && !sparse_cand && tex_mirrored(t) &&
+        !nvn_gpu_only(k->addr)) {
+        VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 fp2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
+        vkGetPhysicalDeviceFormatProperties2(c->phys, ci.format, &fp2);
+        if (fp3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) {
+            VkImageCreateInfo hci = ci;
+            hci.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+            if (usage_ok(&hci)) {
+                ci.usage = usage = hci.usage;
+                host_copy = 1;
+            }
+        }
+    }
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
+    e->host_copy = (uint8_t)host_copy;
     e->key = *k;
     e->checked = e->seen = submit_epoch;   // new: not idle (evict_idle)
     e->t = *t;
@@ -668,8 +703,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->fb_usage = (uint8_t)fb_usage;
 
     if (!defer_init) {
-        init_image(e, vk_upload_begin());
-        vk_upload_end();
+        if (!host_init_image(e)) {
+            init_image(e, vk_upload_begin());
+            vk_upload_end();
+        }
     }
     return e;
 }

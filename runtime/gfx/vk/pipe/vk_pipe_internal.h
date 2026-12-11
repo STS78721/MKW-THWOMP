@@ -211,6 +211,15 @@ void pipe_test_stall(const GfxShader *vs, const GfxShader *fs);   // MKW_PIPE_ST
 int ensure_init(void);
 void pin_subgroup32(VkPipelineShaderStageCreateInfo *st, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *rq,
                            const uint32_t *w, uint64_t words);
+typedef struct {
+    VkShaderModule handle;
+    VkShaderModuleCreateInfo ci;
+    uint32_t *owned;
+    int ok;
+} PipeMod;
+PipeMod make_stage_mod(const uint32_t *w, uint64_t words);
+void pipe_mod_attach(PipeMod *pm, VkPipelineShaderStageCreateInfo *st);
+void pipe_mod_free(PipeMod *pm);
 VkShaderModule make_module(const uint32_t *w, uint64_t words);
 uint32_t binding_span(const GfxShader *s);
 int add_stage(Bindings *B, const GfxShader *s, uint32_t off);

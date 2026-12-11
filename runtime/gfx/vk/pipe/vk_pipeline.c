@@ -547,6 +547,66 @@ void pin_subgroup32(VkPipelineShaderStageCreateInfo *st, VkPipelineShaderStageRe
     st->pNext = rq;
 }
 
+void pipe_mod_attach(PipeMod *pm, VkPipelineShaderStageCreateInfo *st) {
+    if (pm->handle) {
+        st->module = pm->handle;
+    } else if (pm->ok) {
+        st->module = VK_NULL_HANDLE;
+        pm->ci.pNext = st->pNext;
+        st->pNext = &pm->ci;
+    }
+}
+
+void pipe_mod_free(PipeMod *pm) {
+    if (pm->handle) {
+        vkDestroyShaderModule(P.device, pm->handle, NULL);
+        pm->handle = VK_NULL_HANDLE;
+    }
+    free(pm->owned);
+    pm->owned = NULL;
+    pm->ok = 0;
+}
+
+PipeMod make_stage_mod(const uint32_t *w, uint64_t words) {
+    PipeMod pm = {0};
+    uint64_t fixed_n = 0;
+    uint32_t *fixed = spirv_fixup(w, words, &fixed_n);
+    if (fixed) w = fixed, words = fixed_n;
+    uint32_t from = 0, to = 0, smax = P.smem_limit;
+    uint32_t *clamped = spirv_clamp_shared(w, words, smax, &fixed_n, &from, &to);
+    if (clamped) {
+        if (from != to)
+            LOG_ONCE("vk_pipeline: compute shaders declare up to %u bytes of shared memory, the limit is %u: cut to %u",
+                     from, smax, to);
+        free(fixed);
+        fixed = clamped, w = fixed, words = fixed_n;
+    }
+    if (vk_ctx()->has_maintenance5) {
+        uint32_t *kept = NULL;
+        if (w == fixed) { kept = fixed; fixed = NULL; }
+        else {
+            kept = malloc((size_t)words * 4);
+            if (kept) memcpy(kept, w, (size_t)words * 4);
+        }
+        if (kept) {
+            pm.owned = kept;
+            pm.ci = (VkShaderModuleCreateInfo){.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                               .codeSize = (size_t)words * 4, .pCode = kept};
+            pm.ok = 1;
+            LOG_ONCE("vk14: maintenance5 inline shader modules active (zero vkCreateShaderModule churn)");
+        }
+    } else {
+        VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)words * 4, .pCode = w};
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(P.device, &ci, NULL, &m) == VK_SUCCESS) {
+            pm.handle = m;
+            pm.ok = 1;
+        }
+    }
+    free(fixed);
+    return pm;
+}
+
 VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     uint64_t fixed_n = 0;
     uint32_t *fixed = spirv_fixup(w, words, &fixed_n);
@@ -743,7 +803,7 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
     const GfxShader *task = s->mesh ? s->vs : NULL, *mesh = s->mesh ? s->mesh : s->vs;
     uint32_t mesh_off, fs_off;
     mesh_offsets(s, &mesh_off, &fs_off);
-    VkShaderModule mods[3] = {0};
+    PipeMod mods[3] = {0};
     VkPipelineShaderStageCreateInfo st[3];
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq[3];
     uint32_t n = 0;
@@ -757,12 +817,13 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
         const uint32_t *code = gfx_shader_spirv(sh[i], &w);
         uint32_t *moved = offs[i] ? spirv_rebind(code, w, offs[i]) : NULL;
         if (offs[i] && !moved) goto out;
-        mods[i] = make_module(moved ? moved : code, w);   // same length
+        mods[i] = make_stage_mod(moved ? moved : code, w);   // same length
         free(moved);
-        if (!mods[i]) goto out;
+        if (!mods[i].ok) goto out;
         st[n] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                  .stage = bits[i], .module = mods[i], .pName = "main"};
+                                                  .stage = bits[i], .pName = "main"};
         pin_subgroup32(&st[n], &rq[n], code, w);
+        pipe_mod_attach(&mods[i], &st[n]);
         n++;
     }
     static VkDynamicState dyn[64];
@@ -821,7 +882,7 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
     }
 out:
     for (int i = 0; i < 3; i++)
-        if (mods[i]) vkDestroyShaderModule(P.device, mods[i], NULL);
+        pipe_mod_free(&mods[i]);
     return pipe;
 }
 
@@ -948,7 +1009,7 @@ void pipe_test_stall(const GfxShader *vs, const GfxShader *fs) {
 VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off) {
     if (k->meshp) return create_mesh(s, k, l);
     pipe_test_stall(s->vs, s->fs);
-    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    PipeMod vm = {0}, fm = {0};
     uint64_t vw, fw;
     const uint32_t *vcode = gfx_shader_spirv(s->vs, &vw);
     uint32_t *vpatched = NULL, *fpatched = NULL;
@@ -1000,21 +1061,25 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
             free(fpatched), fpatched = NULL;
             fcode = solid_spv, fw = sizeof solid_spv / 4;
         }
-        if (fcode) fm = make_module(fcode, fw);
+        if (fcode) fm = make_stage_mod(fcode, fw);
     }
-    vm = make_module(vcode, vw);
+    vm = make_stage_mod(vcode, vw);
     free(vpatched), free(fpatched);
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (!vm || (s->fs && !fm)) goto out;
+    if (!vm.ok || (s->fs && !fm.ok)) goto out;
 
     VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main"}};
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main"}};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqv, rqf;
     uint64_t sw;
     const uint32_t *scode = gfx_shader_spirv(s->vs, &sw);   // vcode may be a patched copy that is freed by now
     pin_subgroup32(&stages[0], &rqv, scode, sw);
-    if (s->fs) pin_subgroup32(&stages[1], &rqf, gfx_shader_spirv(s->fs, &sw), sw);
+    pipe_mod_attach(&vm, &stages[0]);
+    if (s->fs) {
+        pin_subgroup32(&stages[1], &rqf, gfx_shader_spirv(s->fs, &sw), sw);
+        pipe_mod_attach(&fm, &stages[1]);
+    }
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     uint32_t na = 0, nb = 0;
@@ -1086,8 +1151,8 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
         if (vk_ctx()->has_exec_stats) log_stats(pipe, s);
     }
 out:
-    if (vm) vkDestroyShaderModule(P.device, vm, NULL);
-    if (fm) vkDestroyShaderModule(P.device, fm, NULL);
+    pipe_mod_free(&vm);
+    pipe_mod_free(&fm);
     return pipe;
 }
 

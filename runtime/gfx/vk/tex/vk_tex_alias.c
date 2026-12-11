@@ -138,8 +138,10 @@ Tex *entry_of(const tex_t *t) {
                     e->pub.gpu_owned = 1;
                 }
             } else {
-                init_image(e, vk_upload_begin());
-                vk_upload_end();
+                if (!host_init_image(e)) {
+                    init_image(e, vk_upload_begin());
+                    vk_upload_end();
+                }
                 if (alias) {
                     if (e->pub.mirrored) n_alias_upload++;
                     else n_alias_uninit++;

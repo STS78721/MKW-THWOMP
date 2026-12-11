@@ -108,16 +108,55 @@ static int upload_texpre(Tex *e, uint32_t levels, uint32_t layers) {
     uint64_t h = vk_texpre_hash(t->mem, t->L.size);
     int ok = 0;
     if (vk_texpre_has(h)) {
-        VkBuffer sb;
-        uint8_t *stg;
-        VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
-        if (stg && vk_texpre_load(h, stg, total)) {
-            barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, n, rg);
-            barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
-            ok = 1;
+        VkCtx *c = vk_ctx();
+        if (!e->uploaded && !e->wr_fence && e->host_copy && e->host_inited && c->has_host_image_copy &&
+            e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+            uint8_t *cpu_buf = malloc(total ? (size_t)total : 1);
+            VkMemoryToImageCopy *hr = calloc(n, sizeof *hr);
+            if (cpu_buf && hr && vk_texpre_load(h, cpu_buf, total)) {
+                for (uint32_t i = 0; i < n; i++) {
+                    hr[i] = (VkMemoryToImageCopy){
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+                        .pHostPointer = cpu_buf + rg[i].bufferOffset,
+                        .memoryRowLength = 0,
+                        .memoryImageHeight = 0,
+                        .imageSubresource = rg[i].imageSubresource,
+                        .imageOffset = {0, 0, 0},
+                        .imageExtent = rg[i].imageExtent,
+                    };
+                }
+                VkCopyMemoryToImageInfo hi = {
+                    .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+                    .dstImage = e->pub.image,
+                    .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .regionCount = n,
+                    .pRegions = hr,
+                };
+                if (c->copy_memory_to_image(c->device, &hi) == VK_SUCCESS) {
+                    static uint64_t hic_pre_n, hic_pre_bytes;
+                    uint64_t cnt = __atomic_add_fetch(&hic_pre_n, 1, __ATOMIC_RELAXED);
+                    uint64_t totb = __atomic_add_fetch(&hic_pre_bytes, total, __ATOMIC_RELAXED);
+                    if (cnt == 1 || cnt == 100 || cnt == 500 || cnt % 2000 == 0)
+                        rt_log("vk14: host_image_copy texpre BC7 uploads=%llu (%.2f MiB, zero staging/submit)",
+                               (unsigned long long)cnt, totb / 1048576.0);
+                    ok = 1;
+                }
+            }
+            free(hr);
+            free(cpu_buf);
         }
-        vk_upload_end();
+        if (!ok) {
+            VkBuffer sb;
+            uint8_t *stg;
+            VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
+            if (stg && vk_texpre_load(h, stg, total)) {
+                barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, n, rg);
+                barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+                ok = 1;
+            }
+            vk_upload_end();
+        }
     }
     if (!ok) vk_texpre_record(h, d, pr, (int)n, t->mem, t->L.size);
     free(pr), free(rg);
@@ -202,6 +241,77 @@ static void upload(Tex *e) {
             total += (out + 15) & ~15ull;
             decoded += texels * 4;
         }
+    int can_hic = !e->uploaded && !e->wr_fence && e->host_copy && e->host_inited && !agpu && !acheck &&
+                  e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT && vk_ctx()->has_host_image_copy;
+    int hic_done = 0;
+    if (can_hic) {
+        uint8_t *cpu_buf = malloc(total ? (size_t)total : 1);
+        VkMemoryToImageCopy *hr = calloc(n, sizeof *hr);
+        if (cpu_buf && hr) {
+            k = 0;
+            for (uint32_t lv = 0; lv < levels; lv++)
+                for (uint32_t ly = 0; ly < layers; ly++, k++) {
+                    uint32_t w = rg[k].imageExtent.width, h = rg[k].imageExtent.height, sl = rg[k].imageExtent.depth;
+                    uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
+                    size_t raw = (size_t)rb * rows * sl;
+                    uint8_t *dst = cpu_buf + rg[k].bufferOffset, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+                    if (nvn_deswizzle(d, lv + drop, ly, t->mem, tmp ? tmp : dst, rb)) {
+                        log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
+                                    (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
+                        memset(tmp ? tmp : dst, 0, raw);
+                    }
+                    uint32_t mrl, mih;
+                    if (astc) {
+                        uint64_t a0 = perf_begin();
+                        for (uint32_t z = 0; z < sl; z++)
+                            astc_decode_ldr_mt(tmp + (size_t)z * rb * rows, w, h, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
+                                               dst + (size_t)z * w * h * 4);
+                        perf_end(PERF_ASTC, a0);
+                        mrl = w; mih = h;
+                    } else if (rgb) {
+                        expand_rgb(d->format, tmp, dst, (size_t)w * h * sl);
+                        mrl = w; mih = h;
+                    } else {
+                        mrl = rb / (uint32_t)bpb * (uint32_t)bw;
+                        mih = rows * (uint32_t)bh;
+                        if (lv == 0 && ly == 0 && sl == 1 && glyphs_apply(e->pub.addr, d->format, w, h, dst, rb)) {
+                            g_glyph_addr = e->pub.addr;
+                            g_glyph_gen = glyphs_generation();
+                            __atomic_store_n(&g_glyph_known, 1, __ATOMIC_RELEASE);
+                        }
+                    }
+                    free(tmp);
+                    hr[k] = (VkMemoryToImageCopy){
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+                        .pHostPointer = dst,
+                        .memoryRowLength = mrl,
+                        .memoryImageHeight = mih,
+                        .imageSubresource = rg[k].imageSubresource,
+                        .imageOffset = {0, 0, 0},
+                        .imageExtent = rg[k].imageExtent,
+                    };
+                }
+            VkCopyMemoryToImageInfo hi = {
+                .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+                .dstImage = e->pub.image,
+                .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .regionCount = n,
+                .pRegions = hr,
+            };
+            if (vk_ctx()->copy_memory_to_image(vk_ctx()->device, &hi) == VK_SUCCESS) {
+                static uint64_t hic_n, hic_bytes;
+                uint64_t cnt = __atomic_add_fetch(&hic_n, 1, __ATOMIC_RELAXED);
+                uint64_t totb = __atomic_add_fetch(&hic_bytes, total, __ATOMIC_RELAXED);
+                if (cnt == 1 || cnt == 100 || cnt == 500 || cnt % 2000 == 0)
+                    rt_log("vk14: host_image_copy direct uploads=%llu (%.2f MiB, zero staging/submit)",
+                           (unsigned long long)cnt, totb / 1048576.0);
+                hic_done = 1;
+            }
+        }
+        free(hr);
+        free(cpu_buf);
+    }
+    if (!hic_done) {
     vk_upload_flush_over(64ull << 20);   // as vk_tex_texel.c: the load of a capture sent its textures in one batch
     VkBuffer sb, rbuf = VK_NULL_HANDLE;
     VmaAllocation ralloc = NULL;
@@ -268,6 +378,7 @@ static void upload(Tex *e) {
         vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
     }
     free(raw_copy);
+    }
     free(ar);
     free(rg);
 counted:;

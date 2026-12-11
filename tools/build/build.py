@@ -37,18 +37,25 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "runtime"
 GAME = Path(os.environ.get("MKW_GAME", ROOT / "game"))
 WIN = ROOT / "build/win"  # tools/build/windeps.py
-# The CPU the game and runtime are built for. x86-64: AVX2 (x86-64-v3). AArch64: ARMv8.2 with the extensions of every
-# Cortex-A76-class core or newer (Snapdragon 8cx/8 Gen 1+, Raspberry Pi 5, Apple M): LSE atomics, FP16, RCpc, dot
-# product, CRC32. The lifted code also leaves x18 alone there: kern_ap_stub (runtime/core/kernel/kernel_preempt.c)
-# returns through it.
+# The CPU the game and runtime are built for.
+# Shipped runtime builds (--runtime-only) compile RT_FLAGS with x86-64-v2 (SSE4.2) so older non-AVX2 CPUs run cleanly,
+# while keeping GEN_FLAGS on x86-64-v3 so RT_GAME_ID (mkwgame.id) stays ABI-compatible with existing player mkwgame.dll builds.
+# Override with MKW_CPU_ARCH=v2|v3 or ST_CPU_ARCH=v2|v3.
+_CPU_ENV = (os.environ.get("MKW_CPU_ARCH") or os.environ.get("ST_CPU_ARCH") or "").strip().lower()
+_RT_X86_MARCH = "x86-64-v2" if _CPU_ENV in ("v2", "sse", "sse4.2", "x86-64-v2") else (
+    "x86-64-v3" if _CPU_ENV in ("v3", "avx2", "x86-64-v3") else (
+        "x86-64-v2" if "--runtime-only" in sys.argv else "x86-64-v3"
+    )
+)
 ARCH_FLAGS = {"x86_64": ["-march=x86-64-v3"], "aarch64": ["-march=armv8.2-a+fp16+rcpc+dotprod+crc"]}
+RT_ARCH_FLAGS = {"x86_64": [f"-march={_RT_X86_MARCH}"], "aarch64": ["-march=armv8.2-a+fp16+rcpc+dotprod+crc"]}
 GEN_ARCH_FLAGS = {"x86_64": [], "aarch64": ["-ffixed-x18"]}
 HOST_ARCH = {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(),
                                                                           platform.machine().lower())  # fmt: skip
 ARCH = HOST_ARCH if HOST_ARCH in ARCH_FLAGS else "x86_64"
 GEN_FLAGS = ["-O1", "-fno-strict-aliasing", "-Wno-return-type", "-Wno-unused-label", "-fvisibility=hidden",
              *ARCH_FLAGS[ARCH], *GEN_ARCH_FLAGS[ARCH]]  # fmt: skip
-RT_FLAGS = ["-O2", "-g", "-Wall", "-fno-strict-aliasing", *ARCH_FLAGS[ARCH]]
+RT_FLAGS = ["-O2", "-g", "-Wall", "-fno-strict-aliasing", *RT_ARCH_FLAGS[ARCH]]
 sys.path.insert(0, str(ROOT / "recomp"))
 from versions import detect as detect_version  # noqa: E402  (the game version of a dump: patches, RtGame.version)
 
@@ -63,7 +70,7 @@ def set_arch(arch: str) -> None:
     global ARCH
     ARCH = arch
     GEN_FLAGS[5:] = [*ARCH_FLAGS[arch], *GEN_ARCH_FLAGS[arch]]
-    RT_FLAGS[4:] = ARCH_FLAGS[arch]
+    RT_FLAGS[4:] = RT_ARCH_FLAGS[arch]
 
 
 @dataclass(frozen=True)

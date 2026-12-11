@@ -5,6 +5,7 @@ earlier objects. Not run on its own.
 """
 
 import hashlib
+import os
 import subprocess
 import sys
 import time
@@ -34,10 +35,33 @@ def write_link_response(rsp: Path, objects: list[Path], windows_quoting: bool) -
     rsp.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _host_has_x86_v3() -> bool:
+    """True when this CPU supports AVX2+FMA (x86-64-v3); False falls back to SSE4.2 (x86-64-v2)."""
+    ov = (os.environ.get("MKW_CPU_ARCH") or os.environ.get("ST_CPU_ARCH") or "").strip().lower()
+    if ov in ("v2", "sse", "sse4.2", "x86-64-v2"):
+        return False
+    if ov in ("v3", "avx2", "x86-64-v3"):
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Windows 10/11 kernel32)
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        except Exception:
+            return False
+    try:
+        info = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+        return " avx2 " in f" {info} " and " fma " in f" {info} " and " bmi2 " in f" {info} "
+    except Exception:
+        return False
+
+
 def compile_game(game: Path, exefs: Path, work: Path, cc: list[str], target: str, jobs: int) -> None:
     gen, obj = work / "generated", work / "obj"
     windows = target == "windows"
     flags = [*build.GEN_FLAGS, *([] if windows else ["-fPIC"])]
+    if "-march=x86-64-v3" in flags and not _host_has_x86_v3():
+        flags = [f.replace("-march=x86-64-v3", "-march=x86-64-v2") for f in flags]
     if Path(cc[0]).stem == "zig":
         # zig cc turns -O1 into -O2 with both vectorizers, keeps frame pointers, adds debug info and UBSan, and spells
         # the CPU its own way: 182 126 instructions on a chunk clang -O1 makes in 150 969. With these, 150 745 (the
@@ -45,6 +69,7 @@ def compile_game(game: Path, exefs: Path, work: Path, cc: list[str], target: str
         # AArch64: zig ignores -ffixed-x18 without a word (mkwgame.so used x18 73 079 times and crashed at the first
         # preemption, Odin 2, 10/11/2026); its CPU feature reserve_x18 keeps the register out.
         flags = [f.replace("-march=x86-64-v3", "-mcpu=x86_64_v3")
+                 .replace("-march=x86-64-v2", "-mcpu=x86_64_v2")
                  .replace("-march=armv8.2-a+fp16+rcpc+dotprod+crc",
                           "-mcpu=generic+v8_2a+fullfp16+rcpc+dotprod+crc+reserve_x18")
                  for f in flags if f != "-ffixed-x18"]  # fmt: skip

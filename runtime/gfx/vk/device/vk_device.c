@@ -108,8 +108,19 @@ static int create_instance(void) {
         validate = 0;
     }
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    uint32_t inst_ver = VK_API_VERSION_1_3;
+    const char *vk14_env = cfg_get("MKW_VK14");
+    int allow_vk14 = !vk14_env || !*vk14_env || atoi(vk14_env) != 0;
+    if (allow_vk14) {
+        PFN_vkEnumerateInstanceVersion enum_ver =
+            (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+        uint32_t loader_ver = VK_API_VERSION_1_3;
+        if (enum_ver && enum_ver(&loader_ver) == VK_SUCCESS && loader_ver >= VK_API_VERSION_1_4)
+            inst_ver = VK_API_VERSION_1_4;
+    }
+    g_vk.api_version = inst_ver;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Mario Kart World PC",
-                             .pEngineName = "Mario Kart World PC", .apiVersion = VK_API_VERSION_1_3};
+                             .pEngineName = "Mario Kart World PC", .apiVersion = inst_ver};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
@@ -236,6 +247,7 @@ typedef struct {
     VkPhysicalDeviceVulkan11Features f11;
     VkPhysicalDeviceVulkan12Features f12;
     VkPhysicalDeviceVulkan13Features f13;
+    VkPhysicalDeviceVulkan14Features f14;
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip;
     VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds;
@@ -270,10 +282,13 @@ static int create_device(void) {
     FeatureChain *c = calloc(1, sizeof *c);
     void **tail = &c->f2.pNext;
 #define CHAIN(member, stype) do { c->member.sType = stype; *tail = &c->member; tail = &c->member.pNext; } while (0)
+    int use_vk14 = g_vk.api_version >= VK_API_VERSION_1_4 && g_vk.props.apiVersion >= VK_API_VERSION_1_4;
+    if (!use_vk14) g_vk.api_version = VK_API_VERSION_1_3;
     c->f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     CHAIN(f11, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
     CHAIN(f12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
     CHAIN(f13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    if (use_vk14) CHAIN(f14, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES);
     CHAIN(clip, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT);
 #define OPTIONAL_EXT(flag, name, member, stype) do { \
         if (has_ext(ep, ne, name)) { g_vk.flag = 1; ext[n_ext++] = name; CHAIN(member, stype); } } while (0)
@@ -299,12 +314,14 @@ static int create_device(void) {
     // Feedback loops (vk.h VkCtx.feedback): the layout, and barriers inside dynamic rendering
     int has_fbl = 0, has_lr = 0;
     if (has_ext(ep, ne, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-        has_ext(ep, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)) {
+        (use_vk14 || has_ext(ep, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME))) {
         has_fbl = has_lr = 1;
         ext[n_ext++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
-        ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
         CHAIN(fbl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT);
-        CHAIN(lr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR);
+        if (!use_vk14) {
+            ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+            CHAIN(lr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR);
+        }
     }
     // Placed maps (vk_memory.c placed_pool): MKW_VK_PLACED=1 only, an experiment. The write watch (userfaultfd,
     // PAGEMAP_SCAN) does not see writes into the driver's mapping, so every page there counts as written and its
@@ -404,16 +421,23 @@ static int create_device(void) {
     c->placed.memoryMapRangePlaced = VK_FALSE;   // whole allocations only
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
     g_vk.has_low_latency = has_ll2 && c->pid.presentId;
+    if (use_vk14) {
+        c->f14.pipelineProtectedAccess = VK_FALSE;
+        g_vk.has_maintenance5 = c->f14.maintenance5;
+        g_vk.has_maintenance6 = c->f14.maintenance6;
+        g_vk.has_host_image_copy = c->f14.hostImageCopy;
+    }
     if (has_ll2) rt_log("vk: NVIDIA Reflex (VK_NV_low_latency2): %s", g_vk.has_low_latency ? "available" : "no presentId");
     {
         const char *e = cfg_get("MKW_FEEDBACK");
-        int layout_ok = has_fbl && has_lr && c->fbl.attachmentFeedbackLoopLayout && c->lr.dynamicRenderingLocalRead;
+        int lr_ok = use_vk14 ? (int)c->f14.dynamicRenderingLocalRead : (has_lr && c->lr.dynamicRenderingLocalRead);
+        int layout_ok = has_fbl && lr_ok && c->fbl.attachmentFeedbackLoopLayout;
         g_vk.feedback = e && !strcmp(e, "0") ? VK_FEEDBACK_OFF
                       : layout_ok && !(e && !strcmp(e, "restart")) ? VK_FEEDBACK_LAYOUT : VK_FEEDBACK_RESTART;
         rt_log("vk: feedback loops: %s (attachmentFeedbackLoopLayout %d, dynamicRenderingLocalRead %d)",
                g_vk.feedback == VK_FEEDBACK_LAYOUT ? "feedback layout + by-region barrier"
                : g_vk.feedback == VK_FEEDBACK_RESTART ? "pass restart + full barrier" : "off (MKW_FEEDBACK=0)",
-               has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && c->lr.dynamicRenderingLocalRead);
+               has_fbl && c->fbl.attachmentFeedbackLoopLayout, lr_ok);
     }
 
     static const float prio = 1.0f, prios[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
@@ -495,10 +519,39 @@ static int create_device(void) {
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
         g_vk.min_imported_host_alignment = (uint32_t)emh.minImportedHostPointerAlignment;
     }
+    if (g_vk.has_host_image_copy) {
+        g_vk.copy_memory_to_image = (PFN_vkCopyMemoryToImage)vkGetDeviceProcAddr(g_vk.device, "vkCopyMemoryToImage");
+        g_vk.copy_image_to_memory = (PFN_vkCopyImageToMemory)vkGetDeviceProcAddr(g_vk.device, "vkCopyImageToMemory");
+        g_vk.transition_image_layout = (PFN_vkTransitionImageLayout)vkGetDeviceProcAddr(g_vk.device, "vkTransitionImageLayout");
+        VkPhysicalDeviceHostImageCopyProperties hicp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES};
+        VkPhysicalDeviceProperties2 hp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hicp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &hp2);
+        int gen_dst = 0, gen_src = 0;
+        VkImageLayout *dl = hicp.copyDstLayoutCount ? calloc(hicp.copyDstLayoutCount, sizeof *dl) : NULL;
+        VkImageLayout *sl = hicp.copySrcLayoutCount ? calloc(hicp.copySrcLayoutCount, sizeof *sl) : NULL;
+        if (dl || sl) {
+            hicp.pCopyDstLayouts = dl;
+            hicp.pCopySrcLayouts = sl;
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &hp2);
+            for (uint32_t i = 0; dl && i < hicp.copyDstLayoutCount; i++)
+                if (dl[i] == VK_IMAGE_LAYOUT_GENERAL) { gen_dst = 1; break; }
+            for (uint32_t i = 0; sl && i < hicp.copySrcLayoutCount; i++)
+                if (sl[i] == VK_IMAGE_LAYOUT_GENERAL) { gen_src = 1; break; }
+            free(dl);
+            free(sl);
+        }
+        if (!g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !gen_dst)
+            g_vk.has_host_image_copy = 0;
+        if (g_vk.has_host_image_copy && gen_src && g_vk.copy_image_to_memory)
+            g_vk.has_host_image_copy_src = 1;
+    }
+    if (g_vk.api_version >= VK_API_VERSION_1_4)
+        rt_log("vk: Vulkan 1.4 fast-path active (maintenance5=%d, maintenance6=%d, host_image_copy=%d, host_readback=%d)",
+               g_vk.has_maintenance5, g_vk.has_maintenance6, g_vk.has_host_image_copy, g_vk.has_host_image_copy_src);
     vk_caps_init(&g_vk);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,
-                                 .vulkanApiVersion = VK_API_VERSION_1_3,
+                                 .vulkanApiVersion = g_vk.api_version,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
                                           (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0),
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks()};

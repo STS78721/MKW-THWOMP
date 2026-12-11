@@ -39,6 +39,8 @@ typedef struct Tex {
     uint64_t wr_fence;            // any entry: newest submission recorded to write its image (render, copy, clear,
                                   // storage binding); ReadTexels waits for it instead of draining the replay queue
     uint8_t listed;               // in owned[]
+    uint8_t host_copy;            // Vulkan 1.4 VK_IMAGE_USAGE_HOST_TRANSFER_BIT enabled
+    uint8_t host_inited;          // layout transitioned UNDEFINED->GENERAL synchronously via vkTransitionImageLayout
     uint32_t wt_n;                // WriteTexels into the storage since the last upload
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
     uint64_t rel_bytes;           // while released: its own memory, counted in released_bytes
@@ -109,6 +111,7 @@ static inline uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }
 
 // vk_tex_image.c: images
 Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init);
+int host_init_image(Tex *e);
 void init_image(Tex *e, VkCommandBuffer cb);
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
                    VmaAllocation *alloc);   // in the texture pool when it fits

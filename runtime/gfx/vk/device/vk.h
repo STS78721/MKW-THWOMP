@@ -48,8 +48,16 @@ typedef struct VkCtx {
         has_placed,                         // VK_EXT_map_memory_placed with unmap-reserve: pools as driver memory
         has_colorspace,                     // VK_EXT_swapchain_colorspace (instance): HDR10 swapchains (gfx_hdr.c)
         has_hdr_metadata,                   // VK_EXT_hdr_metadata: the HDR10 swapchain's mastering metadata
-        has_low_latency;                    // THWOMP: VK_NV_low_latency2 + VK_KHR_present_id (presentId): Reflex
+        has_low_latency,                    // THWOMP: VK_NV_low_latency2 + VK_KHR_present_id (presentId): Reflex
+        has_maintenance5,                   // Vulkan 1.4 core: maintenance5 (inline VkShaderModuleCreateInfo)
+        has_maintenance6,                   // Vulkan 1.4 core: maintenance6
+        has_host_image_copy,                // Vulkan 1.4 core: hostImageCopy (direct CPU->VRAM tiled uploads & host transitions)
+        has_host_image_copy_src;            // Vulkan 1.4 core: hostImageCopy direct readbacks (VRAM->CPU from GENERAL)
                                             // mapped at their guest address (vk_memory.c placed_pool)
+    uint32_t api_version;                   // negotiated Vulkan API version (VK_API_VERSION_1_4 when supported, else 1_3)
+    PFN_vkCopyMemoryToImage copy_memory_to_image;
+    PFN_vkCopyImageToMemory copy_image_to_memory;
+    PFN_vkTransitionImageLayout transition_image_layout;
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. MKW_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
     // old behaviour); VK_FEEDBACK_LAYOUT with VK_EXT_attachment_feedback_loop_layout and dynamicRenderingLocalRead

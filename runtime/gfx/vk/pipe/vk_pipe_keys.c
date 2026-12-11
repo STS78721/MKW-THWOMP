@@ -806,12 +806,12 @@ void prebuild_start(void) {
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t first) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
-    VkShaderModule m = make_module(code, words);
-    if (!m) return VK_NULL_HANDLE;
+    PipeMod m = make_stage_mod(code, words);
+    if (!m.ok) return VK_NULL_HANDLE;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"},
                                       .layout = l->layout};
     VkSpecializationMapEntry fse = {FIRST_STORE_ID, 0, sizeof first};
     VkSpecializationInfo fsi = {1, &fse, sizeof first, &first};
@@ -823,6 +823,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
             .requiredSubgroupSize = vk_caps.cs_wide};
         ci.stage.pNext = &rqc;
     }
+    pipe_mod_attach(&m, &ci.stage);
     if (vk_ctx()->has_exec_stats) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -835,7 +836,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
         vk_ctx()->set_name(P.device, &(VkDebugUtilsObjectNameInfoEXT){.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
                            .objectType = VK_OBJECT_TYPE_PIPELINE, .objectHandle = (uint64_t)pipe, .pObjectName = name});
     }
-    vkDestroyShaderModule(P.device, m, NULL);
+    pipe_mod_free(&m);
     return pipe;
 }
 

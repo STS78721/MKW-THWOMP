@@ -65,7 +65,7 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
                                            .dynamicStateCount = P.n_dyn, .pDynamicStates = P.dyn};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri,
                                        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .pDynamicState = &dy};
-    VkShaderModule m = VK_NULL_HANDLE;
+    PipeMod m = {0};
     VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq;
     VkVertexInputAttributeDescription va[32];
@@ -113,9 +113,10 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         sw = vw;
         if (pk->missing && (patched = spirv_add_outputs(vcode, vw, pk->missing, pk->fin, &n2))) vcode = patched, vw = n2;
         else if (pk->missing) LOG_ONCE("vk_pipeline: cannot add missing vertex outputs (mask %#x)", pk->missing);
-        if (!(m = make_module(vcode, vw))) goto out;
-        st.stage = VK_SHADER_STAGE_VERTEX_BIT, st.module = m;
+        if (!(m = make_stage_mod(vcode, vw)).ok) goto out;
+        st.stage = VK_SHADER_STAGE_VERTEX_BIT;
         pin_subgroup32(&st, &rq, scode, sw);
+        pipe_mod_attach(&m, &st);
         pi.stageCount = 1, pi.pStages = &st, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
         pi.layout = lay;
     } else if (kind == LIB_FS) {
@@ -133,9 +134,10 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
             if (at) fcode = at, fw = n2;
             patched = fcode ? spirv_set(fcode, fw, 1) : NULL;
             free(d), free(at);
-            if (!patched || !(m = make_module(patched, fw))) goto out;
-            st.stage = VK_SHADER_STAGE_FRAGMENT_BIT, st.module = m;
+            if (!patched || !(m = make_stage_mod(patched, fw)).ok) goto out;
+            st.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             pin_subgroup32(&st, &rq, scode, sw);
+            pipe_mod_attach(&m, &st);
             pi.stageCount = 1, pi.pStages = &st;
         }
         pi.pMultisampleState = &ms, pi.pDepthStencilState = &ds;
@@ -166,7 +168,7 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
     }
     if (vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
 out:
-    if (m) vkDestroyShaderModule(P.device, m, NULL);
+    pipe_mod_free(&m);
     free(patched);
     return pipe;
 }
