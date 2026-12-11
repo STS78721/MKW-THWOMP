@@ -542,7 +542,12 @@ static int create_device(void) {
         }
         if (!g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !gen_dst)
             g_vk.has_host_image_copy = 0;
-        if (g_vk.has_host_image_copy && gen_src && g_vk.copy_image_to_memory)
+        // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
+        // but uncached PCIe reads on discrete GPUs stall the replay thread on multi-MiB readbacks.
+        int rb_want = (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        const char *rb_env = getenv("MKW_VK14_HOST_READBACK");
+        if (rb_env && *rb_env) rb_want = (*rb_env != '0');
+        if (g_vk.has_host_image_copy && gen_src && g_vk.copy_image_to_memory && rb_want)
             g_vk.has_host_image_copy_src = 1;
     }
     if (g_vk.api_version >= VK_API_VERSION_1_4)
