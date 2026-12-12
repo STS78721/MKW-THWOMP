@@ -1997,8 +1997,8 @@ msgid "Back"
 msgstr "Retour"
 
 msgctxt "UI_LAUNCH_FILES_READY"
-msgid "Game files ready (version 1.0.0 or 1.8.0)"
-msgstr "Fichiers du jeu prêts (version 1.0.0/1.8.0)"
+msgid "Game files ready (version 1.0.0, 1.8.0 or 1.9.0)"
+msgstr "Fichiers du jeu prêts (version 1.0.0/1.8.0/1.9.0)"
 
 msgctxt "UI_LAUNCH_FILES_MISSING"
 msgid "Game files not set up"
@@ -2041,12 +2041,12 @@ msgstr ""
 
 msgctxt "UI_LAUNCH_FILES_HELP"
 msgid ""
-"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0 or 1.8.0, "
+"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0, 1.8.0 or 1.9.0, "
 "dumped from your console (the exefs and romfs folders). The setup checks its version, builds the "
 "game code on this computer and translates the shaders."
 msgstr ""
 "Le jeu n'est pas fourni avec le portage : il faut votre propre copie de Mario Kart World "
-"1.0.0/1.8.0, extraite de votre console (les dossiers exefs et romfs). La préparation vérifie sa "
+"1.0.0/1.8.0/1.9.0, extraite de votre console (les dossiers exefs et romfs). La préparation vérifie sa "
 "version, compile le code du jeu sur cet ordinateur et traduit les shaders."
 
 msgctxt "UI_LAUNCH_NO_TOOLS"
@@ -2117,9 +2117,9 @@ msgstr "%s est chiffré : l'exefs du jeu doit être déchiffré"
 #. %s: the build id of the player's exefs/main (hexadecimal).
 msgctxt "UI_SETUP_ERR_VERSION"
 msgid ""
-"the game is not Mario Kart World 1.0.0 or 1.8.0 (build id %s): only those versions are supported"
+"the game is not Mario Kart World 1.0.0, 1.8.0 or 1.9.0 (build id %s): only those versions are supported"
 msgstr ""
-"le jeu n'est pas Mario Kart World 1.0.0/1.8.0 (build id %s) : seule la 1.0.0/1.8.0 est prise en "
+"le jeu n'est pas Mario Kart World 1.0.0/1.8.0/1.9.0 (build id %s) : seule la 1.0.0/1.8.0/1.9.0 est prise en "
 "charge"
 
 #. %s: how many files the player's RomFS has.

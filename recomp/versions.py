@@ -28,6 +28,7 @@ class Version:
 VERSIONS = (
     Version("1.0.0", 100, "9e244438c3d8ef1c", 205_660, ROOT / "recomp/patches-mkw.txt"),  # 06/11/2026
     Version("1.8.0", 180, "d00e4f399e411d06", 206_202, ROOT / "recomp/patches-mkw-180.txt"),  # 11/11/2026
+    Version("1.9.0", 190, "f5d2aabbe31e639e", 206_332, ROOT / "recomp/patches-mkw-190.txt"),  # 12/12/2026
 )
 
 

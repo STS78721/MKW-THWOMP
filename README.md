@@ -10,8 +10,8 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-requirements)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-under-the-hood)
-[![Game version](https://img.shields.io/badge/game-1.0.0%20%7C%201.8.0-E60012?style=for-the-badge)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.3.3-E60012?style=for-the-badge)](https://github.com/STS78721/MKW-THWOMP/releases/tag/0.3.3)
+[![Game version](https://img.shields.io/badge/game-1.0.0%20%7C%201.8.0%20%7C%201.9.0-E60012?style=for-the-badge)](#-quick-start)
+[![Release](https://img.shields.io/badge/release-0.3.4-E60012?style=for-the-badge)](https://github.com/STS78721/MKW-THWOMP/releases/tag/0.3.4)
 [![Status](https://img.shields.io/badge/status-races%20at%2060%20fps-2ea44f?style=for-the-badge)](#-status)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](#-credits--licence)
 
@@ -22,11 +22,11 @@
 ---
 
 > [!IMPORTANT]
-> **No game files are included.** You need your own legally dumped copy of Mario Kart World (**1.0.0** or the
-> **1.8.0** update): `exefs` and `romfs`. This repository contains only the recompiler, the runtime and the tools.
+> **No game files are included.** You need your own legally dumped copy of Mario Kart World (**1.0.0**, **1.8.0**, or
+> **1.9.0**): `exefs` and `romfs` (or `.nup`). This repository contains only the recompiler, the runtime and the tools.
 
 > [!NOTE]
-> **What's New in `0.3.3`:** Hotfix for races dropping to ~19 fps on discrete GPUs in `0.3.2` (VRAM-to-CPU readbacks now use the GPU copy engine on desktop cards; back to 59–60 fps on an RTX 5070 Ti). Builds on the automatic **Vulkan 1.4 Fast-Path** (`hostImageCopy` direct CPU-to-VRAM tiled texture uploads and zero-submit VRAM-to-CPU readbacks, `maintenance5` inline shader modules, and `maintenance6`) cutting mid-race texture-upload frame spikes by **57%–69%** (`106.1 ms -> 32.5 ms` / `127.2 ms -> 54.7 ms`) with locked `60.0 fps` race pacing and automatic Vulkan 1.3 fallback on older drivers — plus **Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU Support** while keeping `mkwgame.id` 100% compatible for instant in-place upgrades from `0.3.1` and earlier!
+> **What's New in `0.3.4`:** Adds full **Mario Kart World `v1.9.0`** dump support (alongside `1.0.0` and `1.8.0`) with complete code patches, native `libzstd` acceleration, sequence event tracking, and host filesystem overrides (`GetFreeSpaceSize` / `GetSaveDataSize`), while retaining `0.3.3`'s **Vulkan 1.4 Fast-Path** (with discrete-GPU PCIe BAR readback protection so NVIDIA/AMD discrete GPUs stay locked at `60 fps` while iGPUs/APUs get zero-submit readbacks), **Universal SSE4.2 (`x86-64-v2`) / Auto-AVX2 (`x86-64-v3`) CPU Support**, and 100% ABI compatibility (`mkwgame.id` unchanged) for instant in-place upgrades!
 
 ## ✨ Highlights
 
@@ -37,8 +37,8 @@
 ### 🚀 Native code & universal SSE4.2 / Auto-AVX2 CPUs
 Every ARM64 instruction of the game is translated **ahead of time** into C and compiled on your PC into `mkwgame.dll`. No CPU emulation runs while you play. Shipped `mkw.exe` targets **`x86-64-v2` (SSE4.2)** for older non-AVX2 processors, while setup automatically builds `mkwgame.dll` with `x86-64-v3` (AVX2+FMA) on modern CPUs or `x86-64-v2` on older CPUs (`ST_CPU_ARCH=v2|v3` overrideable).
 
-### 🎨 Native Rust offline shaders & Vulkan 1.4 Fast-Path (`0.3.3`)
-- **Automatic Vulkan 1.4 Fast-Path (`1.3` Auto-Fallback):** On Vulkan 1.4 drivers, enables **`hostImageCopy`** direct CPU-to-VRAM tiled uploads and zero-submit VRAM-to-CPU readbacks, **`maintenance5`** inline shader modules (eliminating `VkShaderModule` churn), and **`maintenance6`** — cutting mid-race upload spikes by up to **69%** with `0` validation errors (disable anytime via `MKW_VK14=0`).
+### 🎨 Native Rust offline shaders & Vulkan 1.4 Fast-Path (`0.3.4`)
+- **Automatic Vulkan 1.4 Fast-Path (`1.3` Auto-Fallback):** On Vulkan 1.4 drivers, enables **`hostImageCopy`** direct CPU-to-VRAM tiled uploads (with UMA-only `vkCopyImageToMemory` readbacks so discrete GPUs avoid slow PCIe BAR reads), **`maintenance5`** inline shader modules (eliminating `VkShaderModule` churn), and **`maintenance6`** — cutting mid-race upload spikes by up to **69%** with `0` validation errors (disable anytime via `MKW_VK14=0`).
 - **Pure-Rust Offline Shaders:** All **11,604** SM86 shaders — plus all **26** `PhysicalStorageBuffer64` compute-fallback Task/Mesh `.cs.spv` shaders for AMD Radeon & non-mesh-shader GPUs — compile and SSA-optimize to SPIR-V 100% offline in **~6.5 seconds** via bundled `st-recomp.exe` (zero `glslc`, zero internet downloads, `114 ms` warm prewarm).
 
 ### 🏎️ Locked 60 fps races & split-screen DLSS-G
@@ -80,9 +80,9 @@ buttons and keys. Local multiplayer, LAN play, mods and 20 menu languages.
 
 ### Option A — Prebuilt Windows Release (Recommended)
 
-1. Download **`SteelTemple-MKW-THWOMP-0.3.3-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.3-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
-2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0` or `1.8.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,604 shaders + 26 AMD/compute-mesh `.cs.spv` variants compile offline in ~6.5 seconds with the bundled Rust compiler).
-3. Click **Play**! Existing installs (`0.3.1`, `0.3.0`, `0.2.3e`, and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.3-Update.zip` without recompiling `mkwgame.dll` (`mkwgame.id` unchanged).
+1. Download **`SteelTemple-MKW-THWOMP-0.3.4-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.4-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
+2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,604 shaders + 26 AMD/compute-mesh `.cs.spv` variants compile offline in ~6.5 seconds with the bundled Rust compiler).
+3. Click **Play**! Existing installs (`0.3.3`, `0.3.2`, `0.3.1`, `0.3.0`, and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.4-Update.zip` without recompiling `mkwgame.dll` when staying on the same game dump (`mkwgame.id` unchanged).
 
 ### Option B — Build from Source (Windows)
 

@@ -90,6 +90,33 @@ static const RtVersion versions[] = {
         .sdk_last_index = 0x2da,
         .inits = {{"main", 2960}, {"subsdk0", 0}, {"subsdk1", 4}, {"sdk", 88}},
     },
+    {
+        .number = 190,
+        .display = "1.9.0",
+        .nvn_ret = 0xf141cc,
+        .frame_update = 0x1b29f0,
+        .frame_slot = 0x36ad948,
+        .game_clock = 0x37f9b98,
+        .zstd_multiframe = 0xf340,
+        .zstd_stream = 0xbc90,
+        .rb_create = 0x100100,
+        .rb_alloc_init = 0xed8480,
+        .rb_pool_new = 0x38c720,
+        .rb_pool_init = 0xed8a70,
+        .expheap_create = 0xcf7210,
+        .random_ctor_lr = 0xcf4b08,
+        .random_ctor2_lr = 0x16e23f0,
+        .ui_text_lr = 0x1847420,
+        .ui_focus_fn = 0x7e7820,
+        .camera_service = 0x37becf8,   // RELATIVE at main+0x3727108
+        .race_events = RACE_EVENTS(0x35715e8, 0x3576a70, 0x357c788, 0x356d3c8, 0x35711a8, 0x356bc90, 0x356bde0,
+                                   0x3579848, 0x357b498, 0x356eea0, 0x3572b70, 0x356ff38, 0x3566db8, 0x3571448),
+        .sdk_name_pool = 0xc26452,
+        .sdk_name_offsets = 0xc2b870,
+        .sdk_pointers = 0xe45aa8,
+        .sdk_last_index = 0x2da,
+        .inits = {{"main", 2965}, {"subsdk0", 0}, {"subsdk1", 4}, {"sdk", 88}},
+    },
 };
 
 const RtVersion *rt_version(void) {

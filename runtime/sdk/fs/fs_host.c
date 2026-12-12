@@ -1184,6 +1184,21 @@ static void ov_read_cache_list(Cpu *c) { ret_x(c, read_cache_list(arg_p(c, 0), a
 static void ov_close_cache_list(Cpu *c) { close_cache_list(arg_x(c, 0)); }
 // The fs priority only orders I/O inside the system fs process; host I/O is unordered.
 static void ov_set_priority(Cpu *c) { (void)c; }
+// MKW 1.9.0 queries free space and save-data quota after mounting save storage.
+static uint32_t free_space_size(int64_t *out, const char *path) {
+    if (!out || !path) return FS_R_INVALID_ARGUMENT;
+    *out = 256LL << 20;
+    return 0;
+}
+static uint32_t save_data_size(int64_t *out_size, int64_t *out_journal, const void *uid) {
+    (void)uid;
+    if (!out_size || !out_journal) return FS_R_INVALID_ARGUMENT;
+    *out_size = 256LL << 20;
+    *out_journal = 64LL << 20;
+    return 0;
+}
+static void ov_free_space_size(Cpu *c) { ret_x(c, free_space_size(arg_p(c, 0), arg_p(c, 1))); }
+static void ov_save_data_size(Cpu *c) { ret_x(c, save_data_size(arg_p(c, 0), arg_p(c, 1), arg_p(c, 2))); }
 #undef I32
 #undef I64
 
@@ -1218,6 +1233,8 @@ static void ov_set_priority(Cpu *c) { (void)c; }
 #define S_READ_CACHE_LIST "_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi"
 #define S_CLOSE_CACHE_LIST "_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE"
 #define S_SET_PRIORITY "_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE"
+#define S_FREE_SPACE_SIZE "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc"
+#define S_SAVE_DATA_SIZE "_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE"
 // romfs.c
 #define S_MOUNT_ROM "_ZN2nn2fs8MountRomEPKcPvm"
 #define S_QUERY_CACHE "_ZN2nn2fs22QueryMountRomCacheSizeEPm"
@@ -1254,6 +1271,8 @@ HOST_OVERRIDE(S_OPEN_CACHE_LIST, ov_open_cache_list);
 HOST_OVERRIDE(S_READ_CACHE_LIST, ov_read_cache_list);
 HOST_OVERRIDE(S_CLOSE_CACHE_LIST, ov_close_cache_list);
 HOST_OVERRIDE(S_SET_PRIORITY, ov_set_priority);
+HOST_OVERRIDE(S_FREE_SPACE_SIZE, ov_free_space_size);
+HOST_OVERRIDE(S_SAVE_DATA_SIZE, ov_save_data_size);
 
 // ---- --probe-fs
 // Every check calls the overrides the way guest code does: by synthetic address through rt_call, with AAPCS64

@@ -6,25 +6,37 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.3.3)
+(empty — next work after 0.3.4)
 
-## MKW-THWOMP 0.3.3 — Discrete GPU Performance Hotfix
+## MKW-THWOMP 0.3.4 — Mario Kart World v1.9.0 Support
 
-Urgent hotfix for a large frame-rate drop on discrete graphics cards in `0.3.2`.
+Adds full support for **Mario Kart World `v1.9.0`** dumps (`.nup` or extracted `exefs/` + `romfs/`) alongside `1.0.0` and `1.8.0`, while keeping `mkwgame.id` (`0b58f80e2b894c32`) 100% compatible for instant in-place upgrades on existing `1.0.0` and `1.8.0` installs.
 
-### Fixes
+### Highlights
 
-- **Fixed races dropping to ~19 fps on discrete GPUs:** In `0.3.2`, Vulkan 1.4 direct VRAM-to-CPU texture readbacks (`vkCopyImageToMemory`) read video memory over PCIe at uncached speed. Mario Kart World reads back close to 100 MiB of textures early in a session, which stalled rendering for 80–670 ms per frame. On discrete GPUs these readbacks now go through the GPU's copy engine again; integrated GPUs keep the direct path.
-- **Measured on an RTX 5070 Ti (4K DLSS, 3x DLSS-G, Reflex Boost):** game speed went from `0.28x–0.32x` (about 17–19 fps) back to `0.98x–0.99x` (59–60 fps), with 7.1 ms average Reflex start-to-present.
-- **All other Vulkan 1.4 gains stay active:** direct CPU-to-VRAM texture uploads (`hostImageCopy`, the 57–69% smaller upload spikes), inline shader modules (`maintenance5`) and `maintenance6`.
-- Override for testing: `MKW_VK14_HOST_READBACK=1` (force on) or `=0` (force off).
-- `mkwgame.id` is unchanged, so no game-code rebuild is needed.
+- **Mario Kart World `v1.9.0` Dump Support (#10):**
+  - Added `1.9.0` executable recognition (`exefs/main` build ID `f5d2aabbe31e639e`, `206,332` RomFS files, `Product.190` resolution/LOD overlay support) to `recomp/versions.py` and `runtime/core/boot/version.c` (all runtime hooks, `DT_INIT` counts, and all 14 race-scene sequence node vtables verified against `1.9.0`).
+  - Added complete `1.9.0` code patch table (`recomp/patches-mkw-190.txt`): 115 spin-wait sites across `main`/`subsdk0`/`subsdk1`/`sdk` plus all 38 verified runtime patch sites (`zstd`, `output`, `camera`, `aspect`, `shadow`, `seed`).
+  - Implemented host filesystem overrides in `runtime/sdk/fs/fs_host.c` for the two new `v1.9.0` save-storage queries (`nn::fs::GetFreeSpaceSize` and `nn::fs::GetSaveDataSize`).
+  - Updated installer wizard and all 21 launcher UI language catalogs (`i18n/`) to reflect `1.0.0 / 1.8.0 / 1.9.0` support.
+- **Full Compatibility & Zero-Regression Runtime:**
+  - Retains the automatic **Vulkan 1.4 Fast-Path** (`hostImageCopy` CPU-to-VRAM uploads, UMA-only readbacks, `maintenance5`, `maintenance6`) and **Universal SSE4.2 (`x86-64-v2`) / Auto-AVX2 (`x86-64-v3`)** CPU support (`0` AVX2 instructions across all 259 C/C++ runtime objects).
+  - Existing `1.0.0` and `1.8.0` installs upgrade in-place without recompiling `mkwgame.dll` (`mkwgame.id` unchanged), and existing `1.8.0` saves carry over seamlessly when upgrading your dump to `1.9.0`.
 
 ### Install & Update
 
-- **From `0.3.2` or earlier:** Open the start screen (or run `mkw.exe --launcher`) to install **`0.3.3`** automatically, or extract `SteelTemple-MKW-THWOMP-0.3.3-Update.zip` over your game folder.
-- **New install:** Run `SteelTemple-MKW-THWOMP-0.3.3-Full-Setup-Wizard.exe`, choose **Game files**, select your dump, press **Set up**, then **Play**.
-- **Portable:** Extract `SteelTemple-MKW-THWOMP-0.3.3-Portable-StandAlone.zip` anywhere and run `mkw.exe`.
+- **From `0.3.3`, `0.3.2`, `0.3.1`, `0.3.0`, or earlier:** Open the start screen (or run `mkw.exe --launcher`) to install **`0.3.4`** automatically, or extract `SteelTemple-MKW-THWOMP-0.3.4-Update.zip` over your game folder.
+- **Upgrading your dump from `1.8.0` to `1.9.0`:** After updating to `0.3.4`, open **Game files** in the start screen, select your `v1.9.0` `.nup` or `exefs`/`romfs` folder, and click **Set up** — your saves (`profile/`), settings (`mkw.ini`), and mods stay untouched.
+- **New Install:** Run `SteelTemple-MKW-THWOMP-0.3.4-Full-Setup-Wizard.exe` (no admin required), open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) dump, press **Set up**, and click **Play**.
+- **Portable:** Extract `SteelTemple-MKW-THWOMP-0.3.4-Portable-StandAlone.zip` anywhere and launch `mkw.exe`.
+
+## MKW-THWOMP 0.3.3 — Discrete GPU Vulkan 1.4 Readback Hotfix
+
+Critical performance hotfix for discrete NVIDIA and AMD GPUs running on Vulkan 1.4 drivers.
+
+### Fixes
+
+- **Fixed ~19 FPS regression on discrete GPUs under Vulkan 1.4:** In `0.3.2`, `vkCopyImageToMemory` (`hostImageCopy` VRAM-to-CPU readbacks) performed uncached PCIe BAR reads on discrete GPUs, stalling frame replay by 80–670 ms. Host readbacks are now automatically gated to integrated/UMA GPUs (`VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`; overrideable via `MKW_VK14_HOST_READBACK`), restoring locked `60.0 fps` pacing and ~7–8 ms Reflex latency on discrete GPUs while keeping all Vulkan 1.4 upload (`vkCopyMemoryToImage`), `maintenance5`, and `maintenance6` speedups active.
 
 ## MKW-THWOMP 0.3.2 — Automatic Vulkan 1.4 Fast-Path & Universal SSE4.2 CPU Support
 

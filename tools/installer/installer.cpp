@@ -668,12 +668,12 @@ static int setup_main(int argc, char **argv) {
             card(S, colw, "Shaders ready before you race",
                  "All 11 604 shader programs are translated during setup, so worlds don't pop in while you drive.");
             card(S, colw, "60 fps, a PC settings menu, your controllers",
-                 "Vulkan 1.3 with frame generation and FSR; a Switch-2-style menu (F1) in the dark theme; Xbox, DualSense and Switch 2 pads.");
+                 "Vulkan 1.4 / 1.3 with DLSS/FSR and frame generation; a Switch-2-style menu (F1) in the dark theme; Xbox, DualSense and Switch 2 pads.");
             ImGui::SetCursorScreenPos(ImVec2(x0, ImGui::GetCursorScreenPos().y + 4 * S));
             ImGui::PushTextWrapPos(x0 + colw);
             ImGui::PushFont(U.small);
             wrapped(C_WARN, "No game files are included. After installing, the start screen sets the game up from your own dump "
-                            "of Mario Kart World (1.0.0 or the 1.8.0 update).");
+                            "of Mario Kart World (1.0.0, 1.8.0, or 1.9.0).");
             ImGui::PopFont();
             ImGui::PopTextWrapPos();
             if (!pl.ok && !shot_frame) {

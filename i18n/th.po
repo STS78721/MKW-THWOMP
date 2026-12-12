@@ -1962,8 +1962,8 @@ msgid "Back"
 msgstr "กลับ"
 
 msgctxt "UI_LAUNCH_FILES_READY"
-msgid "Game files ready (version 1.0.0 or 1.8.0)"
-msgstr "ไฟล์เกมพร้อมแล้ว (เวอร์ชัน 1.0.0 หรือ 1.8.0)"
+msgid "Game files ready (version 1.0.0, 1.8.0 or 1.9.0)"
+msgstr "ไฟล์เกมพร้อมแล้ว (เวอร์ชัน 1.0.0, 1.8.0 หรือ 1.9.0)"
 
 msgctxt "UI_LAUNCH_FILES_MISSING"
 msgid "Game files not set up"
@@ -2006,11 +2006,11 @@ msgstr ""
 
 msgctxt "UI_LAUNCH_FILES_HELP"
 msgid ""
-"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0 or 1.8.0, "
+"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0, 1.8.0 or 1.9.0, "
 "dumped from your console (the exefs and romfs folders). The setup checks its version, builds the "
 "game code on this computer and translates the shaders."
 msgstr ""
-"เกมไม่ได้มาพร้อมพอร์ต: ต้องใช้สำเนา Mario Kart World 1.0.0 หรือ 1.8.0 ของคุณเอง "
+"เกมไม่ได้มาพร้อมพอร์ต: ต้องใช้สำเนา Mario Kart World 1.0.0, 1.8.0 หรือ 1.9.0 ของคุณเอง "
 "ที่ดัมพ์จากคอนโซลของคุณ (โฟลเดอร์ exefs และ romfs) การตั้งค่าจะตรวจเวอร์ชัน "
 "สร้างโค้ดเกมบนคอมพิวเตอร์เครื่องนี้ และแปลเชเดอร์"
 
@@ -2081,8 +2081,8 @@ msgstr "%s ถูกเข้ารหัส: ต้องถอดรหัส 
 #. %s: the build id of the player's exefs/main (hexadecimal).
 msgctxt "UI_SETUP_ERR_VERSION"
 msgid ""
-"the game is not Mario Kart World 1.0.0 or 1.8.0 (build id %s): only those versions are supported"
-msgstr "เกมไม่ใช่ Mario Kart World 1.0.0 หรือ 1.8.0 (build id %s): รองรับเฉพาะเวอร์ชันเหล่านั้น"
+"the game is not Mario Kart World 1.0.0, 1.8.0 or 1.9.0 (build id %s): only those versions are supported"
+msgstr "เกมไม่ใช่ Mario Kart World 1.0.0, 1.8.0 หรือ 1.9.0 (build id %s): รองรับเฉพาะเวอร์ชันเหล่านั้น"
 
 #. %s: how many files the player's RomFS has.
 msgctxt "UI_SETUP_ERR_ROMFS"

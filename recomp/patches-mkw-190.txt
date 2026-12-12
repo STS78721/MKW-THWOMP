@@ -1,0 +1,162 @@
+# Code patches of MKW 1.9.0 (exefs/main build id f5d2aabbe31e639e; recomp/versions.py). The same sets as
+# recomp/patches-mkw-180.txt (1.8.0), located and verified against the 1.9.0 executable.
+#
+# Spin waits (tools/cpu/spin_waits.py --modules main,subsdk0,subsdk1,sdk).
+# main: 80 spin waits
+spin main 911c4 91238   # 17 instructions; stc
+spin main 187770 187778   # 3 instructions; loads
+spin main 187f10 187f18   # 3 instructions; loads
+spin main 18974c 189754   # 3 instructions; loads
+spin main 18986c 189874   # 3 instructions; loads
+spin main 189fa0 189fa8   # 3 instructions; loads
+spin main 18e2ec 18e2f4   # 3 instructions; loads
+spin main 18e408 18e410   # 3 instructions; loads
+spin main 18eb40 18eb48   # 3 instructions; loads
+spin main 18f920 18f928   # 3 instructions; loads
+spin main 190494 19049c   # 3 instructions; loads
+spin main 5e14e8 5e1538   # 7 instructions; loads
+spin main 5e1544 5e1594   # 7 instructions; loads
+spin main 5e159c 5e15ec   # 7 instructions; loads
+spin main 68f960 68fb4c   # 10 instructions; loads
+spin main 6e9854 6e9874 6e98a0 6e9930 6e9970   # 19 instructions; loads
+spin main 6eb204 6eb254 6eb280 6eb3d8   # 16 instructions; loads
+spin main 6eb2cc 6eb2ec 6eb318 6eb360   # 16 instructions; loads
+spin main 7a3f34 7a3f8c   # 14 instructions; loads
+spin main 7ae150 7ae15c   # 4 instructions; loads
+spin main a647cc a647f4   # 3 instructions; loads
+spin main a96100 a9619c   # 23 instructions; loads
+spin main a96830 a968cc   # 23 instructions; loads
+spin main b94b1c b94b24   # 3 instructions; loads
+spin main e8815c e88164   # 3 instructions; loads
+spin main e887b0 e887b8   # 3 instructions; loads
+spin main f066cc f06704   # 5 instructions; loads
+spin main f3547c f35488 f354c8   # 20 instructions; loads
+spin main 10401a0 10401b8   # 7 instructions; loads
+spin main 10d6560 10d6694   # 17 instructions; loads
+spin main 10df54c 10df564 10df580   # 13 instructions; loads
+spin main 11954c8 119557c   # 19 instructions; stc
+spin main 1656b34 1656b48 1656b88   # 10 instructions; loads
+spin main 16f2940 16f29a4   # 9 instructions; loads
+spin main 1702604 170265c   # 14 instructions; loads
+spin main 174155c 17416b4 17416bc 17416c4   # 13 instructions; stc
+spin main 1757580 1757590   # 5 instructions; loads
+spin main 18d33a4 18d33b0   # 4 instructions; loads
+spin main 1a459cc 1a459e0   # 6 instructions; loads
+spin main 1acd008 1acd0a4   # 6 instructions; loads
+spin main 1b23208 1b232a4   # 6 instructions; loads
+spin main 1b952c8 1b952d4 1b952f0   # 11 instructions; loads
+spin main 1b97520 1b9752c 1b97534   # 6 instructions; loads
+spin main 1b9760c 1b97618 1b97620   # 6 instructions; loads
+spin main 1bb37a0 1bb37dc 1bb3844   # 18 instructions; loads
+spin main 1bc488c 1bc489c   # 5 instructions; loads
+spin main 2282c74 2282cb0   # 10 instructions; loads
+spin main 24c86dc 24c8704   # 3 instructions; loads
+spin main 265dd68 265dd90   # 3 instructions; loads
+spin main 2694690 2694698   # 3 instructions; loads
+spin main 26c64a4 26c64bc   # 7 instructions; loads
+spin main 2727c74 2727cbc   # 3 instructions; loads
+spin main 273118c 27311f4   # 8 instructions; loads
+spin main 27312d8 2731340   # 8 instructions; loads
+spin main 273dc68 273dc88   # 4 instructions; loads
+spin main 273dd4c 273dd6c   # 4 instructions; loads
+spin main 28fe7a0 28fe7a8   # 3 instructions; loads
+spin main 28ff970 28ff978   # 3 instructions; loads
+spin main 28ffe58 28ffe60   # 3 instructions; loads
+spin main 2900830 2900838   # 3 instructions; loads
+spin main 29008ec 29008f4   # 3 instructions; loads
+spin main 2900978 2900980   # 3 instructions; loads
+spin main 2901078 2901080   # 3 instructions; loads
+spin main 2901160 2901168   # 3 instructions; loads
+spin main 2901934 290193c   # 3 instructions; loads
+spin main 2901a64 2901a6c   # 3 instructions; loads
+spin main 2901b68 2901b70   # 3 instructions; loads
+spin main 2901d50 2901d58   # 3 instructions; loads
+spin main 2901e48 2901e50   # 3 instructions; loads
+spin main 290332c 2903334   # 3 instructions; loads
+spin main 29033f0 29033f8   # 3 instructions; loads
+spin main 2903578 2903580   # 3 instructions; loads
+spin main 2904c84 2904c8c   # 3 instructions; loads
+spin main 2904d38 2904d40   # 3 instructions; loads
+spin main 2905d24 2905d2c   # 3 instructions; loads
+spin main 2905df4 2905dfc   # 3 instructions; loads
+spin main 2909d6c 2909d74   # 3 instructions; loads
+spin main 290a5d8 290a5e0   # 3 instructions; loads
+spin main 290a668 290a670   # 3 instructions; loads
+spin main 29aade0 29aade4   # 2 instructions; loads
+# subsdk0: 2 spin waits
+spin subsdk0 80f40 80f4c   # 4 instructions; loads
+spin subsdk0 82384 82394   # 5 instructions; loads
+# subsdk1: 10 spin waits
+spin subsdk1 14160 14210 14250 14268   # 16 instructions; loads
+spin subsdk1 1c880 1c8a8   # 11 instructions; loads
+spin subsdk1 1cad4 1caf8   # 10 instructions; loads
+spin subsdk1 386a0 386d0   # 5 instructions; loads
+spin subsdk1 38724 387a4   # 5 instructions; loads
+spin subsdk1 3bf88 3bfa8   # 9 instructions; loads
+spin subsdk1 3c008 3c028   # 9 instructions; loads
+spin subsdk1 3f640 3f644   # 2 instructions; loads
+spin subsdk1 3f670 3f6f0   # 11 instructions; loads
+spin subsdk1 21350c 213514   # 3 instructions; loads
+# sdk: 4 spin waits
+spin sdk 27aa30 27aa38   # 3 instructions; loads
+spin sdk 349840 349850   # 5 instructions; loads
+spin sdk 5ce968 5ce980   # 7 instructions; loads
+spin sdk 70c68c 70c7b8 70c7c8   # 32 instructions; loads
+
+# zstd on the host's libzstd (runtime/sdk/ov/ov_zstd.c). main+0xf340 is ZSTD_decompressMultiFrame;
+# main+0xe7e4 (one-shot wrapper), main+0x94df4, and main+0xd36c call it.
+set zstd MKW_ZSTD_NATIVE 1
+site zstd main d36c 940007f5 94e04f21   # bl ZSTD_decompressMultiFrame -> host_multiframe (patch page + 0xff0)
+site zstd main e7e4 940002d7 94e04a03   # same (one-shot wrapper)
+site zstd main 94df4 97fde953 94de307f   # same
+# The loads stream: main+0xbc90 (stream, src, size, ddict); its only call is from main+0xbc4c.
+site zstd main bc4c 94000011 94e054e5   # bl main+0xbc90 -> host_stream (patch page + 0xfe0)
+
+# The game's output size: 2560 | 1440 << 32 built in x10 (GraphicsSystem constructor).
+set output MKW_OUTPUT_PATCH 0
+site output main c87f4c d281400a @page:x10 f947e94a   # mov x10, #0xa00 -> adrp x10, page; ldr x10, [x10, #0xfd0]
+site output main c87f58 f2c0b40a d503201f            # movk x10, #0x5a0, lsl #32 -> nop
+
+# No camera (GameChat's USB camera): main+0xd20ee0 opens the camera service and aborts without console services.
+set camera MKW_CAMERA_SKIP 1
+site camera main d1f184 94000757 d503201f   # bl main+0xd20ee0 -> nop
+site camera main d1f18c 94000085 94ac0771   # bl main+0xd1f3a0 -> host_camera_event (patch page + 0xf50)
+
+# Camera aspect & UI projection/rows.
+set aspect MKW_ASPECT_PATCH 0
+site aspect main 7c924 1e211800 94de9197   # fdiv s0, s0, s1 -> bl host_aspect (patch page + 0xf80)
+site aspect main 7c9d4 1e211800 94de916b   # same
+site aspect main 1835120 97ffe738 947faf94   # bl DrawInfo getter -> bl host_ui_proj (patch page + 0xf70)
+site aspect main 184741c 97ff9e79 947f66d5   # same
+site aspect main 1836584 ad4092a0 947faa6f   # ldp q0, q4, [x21, #0x10] -> bl host_ui_rows2 (patch page + 0xf40)
+
+# Shadow map: main+0x100100 RenderBuffer creation, main+0xed8480 DynamicTextureAllocator(DL) setup.
+set shadow MKW_SHADOW_PATCH 0
+site shadow main ffdd0 940000cc 94dc847c   # bl main+0x100100 -> host_shadow_rb (patch page + 0xfc0)
+site shadow main d4d910 94062adc 94ab4da0   # bl main+0xed8480 -> host_shadow_pool (patch page + 0xf90)
+site shadow main ed85ac 52800101 52800201   # mov w1, #8 -> #16: the pool table's bytes
+site shadow main ed85c0 52800029 52800049   # mov w9, #1 -> #2: its slots
+
+# Seed: GetSystemTick calls followed within ~45 instructions by movk #0x6c07 (excluding 0x92d130, twin of 1.8.0's 0x915cbc).
+set seed MKW_SEED_PATCH 0
+site seed main 9b5e0 94ad1338 94de1674   # bl nn::os::GetSystemTick -> host_seed_tick (patch page + 0xfb0)
+site seed main 1dbbbc 94a811c1 94d914fd   # same
+site seed main 1e049c 94a7ff89 94d902c5   # same
+site seed main 1e0534 94a7ff63 94d9029f   # same
+site seed main 1e05b0 94a7ff44 94d90280   # same
+site seed main 1e36f8 94a7f2f2 94d8f62e   # same
+site seed main 5aa724 9498d6e7 94c9da23   # same
+site seed main 5aee1c 9498c529 94c9c865   # same
+site seed main 64cfbc 94964cc1 94c74ffd   # same
+site seed main 81ad40 948f1560 94c0189c   # same
+site seed main 82f2a4 948ec407 94bfc743   # same
+site seed main 8a0364 948cffd7 94be0313   # same
+site seed main 9291d4 948adc3b 94bbdf77   # same
+site seed main 97edd0 9489853c 94ba8878   # same
+site seed main 983a7c 94897211 94ba754d   # same
+site seed main 9ce964 94884657 94b94993   # same
+site seed main ab0058 9484c09a 94b5c3d6   # same
+site seed main c1106c 947f3c95 94b03fd1   # same
+site seed main cf4b04 947badef 94acb12b   # same; sead::Random constructor
+site seed main d83320 947973e8 94aa7724   # same
+site seed main 16e23ec 9453f7b5 9484faf1   # same; the other sead::Random constructor
