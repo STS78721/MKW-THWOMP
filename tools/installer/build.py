@@ -12,7 +12,6 @@ its standard library).
 """
 
 import argparse
-import os
 import re
 import shutil
 import struct
