@@ -315,8 +315,8 @@ msgstr ""
 
 msgctxt "UI_MENU_DETAIL_DESC"
 msgid ""
-"How far objects keep their detailed models before switching to simpler ones. Console is the "
-"Switch 2's. Impact on frame rate: low."
+"How far objects keep their detailed models before switching to simpler ones. Console (2x) is the "
+"Switch 2's. Note: Very high (4x) is very taxing, even for high-end systems."
 msgstr ""
 
 msgctxt "UI_MENU_DETAIL_LOW"

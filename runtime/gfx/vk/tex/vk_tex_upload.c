@@ -418,6 +418,137 @@ counted:;
     perf_end(PERF_TEX, p0);
 }
 
+// Coalesced batching for small/medium ASTC->BC7 copies (astc_into_sparse streams up to ~1,000 tiny terrain tiles back-to-back).
+// Collecting consecutive regions targeting the same (dst_img, aspect, bw, bh, srgb, bc7) collapses ~1,000 staging buffers,
+// ~6,000 ALL_COMMANDS barriers, and mid-frame upload submits into one vk_astc_record() call.
+// Lock order: always cmd_lock (via vk_upload_begin) -> leaf astc_batch_lock; never inverted.
+#define ASTC_BATCH_MAX_REGIONS 1024u
+#define ASTC_BATCH_MAX_BYTES   (8ull << 20)
+#define ASTC_BATCH_DIRECT_MIN  (4ull << 20)
+
+typedef struct {
+    VkImage dst_img;
+    VkImageAspectFlags aspect;
+    uint32_t bw, bh;
+    int srgb, bc7;
+    uint32_t level_mask;
+    uint32_t min_layer, max_layer;
+    uint8_t *raw;
+    size_t bytes, raw_cap;
+    VkAstcRegion *rg;
+    uint32_t n, rg_cap;
+} AstcBatch;
+
+static PlatMutex astc_batch_lock;
+static PlatOnce astc_batch_once = PLAT_ONCE_INIT;
+static AstcBatch astc_ab, astc_spare;
+static volatile int32_t astc_pending;
+static _Thread_local int astc_in_flush;
+static uint64_t astc_stat_flushes, astc_stat_regions, astc_stat_bytes, astc_stat_direct;
+
+static void astc_batch_init(void *p) { (void)p; plat_mutex_init(&astc_batch_lock); }
+
+int vk_texture_astc_pending(void) {
+    return !astc_in_flush && __atomic_load_n(&astc_pending, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int astc_batch_overlaps(const AstcBatch *b, uint32_t dlevel, uint32_t dlayer, uint32_t layers,
+                               int32_t dx, int32_t dy, uint32_t w, uint32_t h) {
+    if (!b->n) return 0;
+    if (!(b->level_mask & (1u << (dlevel & 31)))) return 0;
+    uint32_t dl_end = dlayer + layers;
+    if (dl_end <= b->min_layer || dlayer > b->max_layer) return 0;
+    int32_t dx1 = dx + (int32_t)w, dy1 = dy + (int32_t)h;
+    for (uint32_t i = 0; i < b->n; i++) {
+        const VkAstcRegion *r = &b->rg[i];
+        if (r->level != dlevel || r->layer < dlayer || r->layer >= dl_end) continue;
+        if (dx < r->offset.x + (int32_t)r->w && dx1 > r->offset.x &&
+            dy < r->offset.y + (int32_t)r->h && dy1 > r->offset.y)
+            return 1;
+    }
+    return 0;
+}
+
+static void astc_batch_flush_impl(int from_upload) {
+    if (astc_in_flush || !__atomic_load_n(&astc_pending, __ATOMIC_ACQUIRE) || !vk_ctx()) return;
+    plat_once(&astc_batch_once, astc_batch_init, NULL);
+    astc_in_flush = 1;
+    do {
+        if (!from_upload) vk_upload_flush_over(64ull << 20);
+        VkCommandBuffer cb = vk_upload_begin();
+        plat_mutex_lock(&astc_batch_lock);
+        if (!astc_ab.n) {
+            __atomic_store_n(&astc_pending, 0, __ATOMIC_RELEASE);
+            plat_mutex_unlock(&astc_batch_lock);
+            vk_upload_end();
+            break;
+        }
+        AstcBatch job = astc_ab;
+        astc_ab = (AstcBatch){.raw = astc_spare.raw, .raw_cap = astc_spare.raw_cap,
+                              .rg = astc_spare.rg, .rg_cap = astc_spare.rg_cap};
+        astc_spare.raw = NULL, astc_spare.raw_cap = 0, astc_spare.rg = NULL, astc_spare.rg_cap = 0;
+        __atomic_store_n(&astc_pending, 0, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&astc_batch_lock);
+
+        VkBuffer sb;
+        uint8_t *stg = vk_staging(job.bytes, &sb, NULL);
+        memcpy(stg, job.raw, job.bytes);
+        barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        (void)vk_astc_record(cb, sb, job.bytes, job.rg, (int)job.n, job.bw, job.bh, job.srgb,
+                             job.dst_img, job.aspect, job.bc7, VK_NULL_HANDLE);
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+        vk_upload_end();
+
+        plat_mutex_lock(&astc_batch_lock);
+        astc_stat_flushes++;
+        astc_stat_regions += job.n;
+        astc_stat_bytes += job.bytes;
+        uint64_t fl = astc_stat_flushes, rg = astc_stat_regions, by = astc_stat_bytes, dir = astc_stat_direct;
+        if (!astc_spare.raw && !astc_spare.rg) {
+            astc_spare.raw = job.raw, astc_spare.raw_cap = job.raw_cap;
+            astc_spare.rg = job.rg, astc_spare.rg_cap = job.rg_cap;
+            job.raw = NULL, job.rg = NULL;
+        }
+        plat_mutex_unlock(&astc_batch_lock);
+        free(job.raw);
+        free(job.rg);
+        if (fl == 1 || fl == 16 || fl % 256 == 0)
+            rt_log("vk: ASTC batch: %llu flushes, %llu regions (avg %.1f/batch, %.1f MiB, %llu direct)",
+                   (unsigned long long)fl, (unsigned long long)rg, fl ? (double)rg / (double)fl : 0.0,
+                   by / 1048576.0, (unsigned long long)dir);
+    } while (from_upload && __atomic_load_n(&astc_pending, __ATOMIC_ACQUIRE));
+    astc_in_flush = 0;
+}
+
+void vk_texture_astc_flush(void) { astc_batch_flush_impl(0); }
+void vk_texture_astc_flush_in_upload(void) { astc_batch_flush_impl(1); }
+
+void vk_texture_astc_flush_image(VkImage img) {
+    if (!img || !vk_texture_astc_pending()) return;
+    plat_once(&astc_batch_once, astc_batch_init, NULL);
+    plat_mutex_lock(&astc_batch_lock);
+    int match = astc_ab.n && astc_ab.dst_img == img;
+    plat_mutex_unlock(&astc_batch_lock);
+    if (match) astc_batch_flush_impl(0);
+}
+
+void vk_texture_astc_shutdown(void) {
+    if (vk_ctx() && vk_texture_astc_pending()) astc_batch_flush_impl(0);
+    plat_once(&astc_batch_once, astc_batch_init, NULL);
+    plat_mutex_lock(&astc_batch_lock);
+    if (astc_stat_flushes || astc_stat_direct)
+        rt_log("vk: ASTC batch total: %llu flushes, %llu regions (avg %.1f/batch, %.1f MiB, %llu direct)",
+               (unsigned long long)astc_stat_flushes, (unsigned long long)astc_stat_regions,
+               astc_stat_flushes ? (double)astc_stat_regions / (double)astc_stat_flushes : 0.0,
+               astc_stat_bytes / 1048576.0, (unsigned long long)astc_stat_direct);
+    free(astc_ab.raw), free(astc_ab.rg);
+    free(astc_spare.raw), free(astc_spare.rg);
+    astc_ab = (AstcBatch){0};
+    astc_spare = (AstcBatch){0};
+    __atomic_store_n(&astc_pending, 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&astc_batch_lock);
+}
+
 // A texture copy from an ASTC texture kept as RGBA8 (under 256x256) into one re-encoded as BC7: the source's own ASTC
 // blocks, read from its storage, decoded and encoded straight into dst. MKW fills the small levels (5-11) of its sparse
 // terrain arrays this way, from small ASTC textures; skipped, those levels read zero and the race's bushes and cacti,
@@ -426,16 +557,101 @@ int vk_texture_astc_copy(const tex_t *src, uint32_t level, uint32_t layer, uint3
                          uint32_t w, uint32_t h, const VkTexImage *dst, VkImageAspectFlags aspect, uint32_t dlevel,
                          uint32_t dlayer, int32_t dx, int32_t dy, int bc7) {
     TexVkFormat f;
-    if (!tex_vk_format(src->d.format, &f) || !f.astc_bw || !src->mem || x % f.astc_bw || y % f.astc_bh || dx % 4 || dy % 4)
+    if (!layers || !w || !h || !tex_vk_format(src->d.format, &f) || !f.astc_bw || !src->mem ||
+        x % f.astc_bw || y % f.astc_bh || dx % 4 || dy % 4)
         return 0;
+    if (!vk_astc_gpu() || f.astc_bw < 4 || f.astc_bh < 4 || f.astc_bw > 12 || f.astc_bh > 12) return 0;
     uint32_t rb = (w + f.astc_bw - 1) / f.astc_bw * 16, rows = (h + f.astc_bh - 1) / f.astc_bh;
     size_t per = (size_t)rb * rows;
-    VkAstcRegion *ar = calloc(layers, sizeof *ar);
+    size_t total = per * layers;
+    // MKW_ASTC_PROBE_LEVEL=<n> (diagnosis): the first copies into level n read back the decoded texels and log them with
+    // the source's first block (the bushes' level 11 of the terrain arrays sampled black, 01/11/2026).
+    static int probe = -2;
+    static volatile int32_t n_probed;
+    if (probe == -2) probe = cfg_get("MKW_ASTC_PROBE_LEVEL") ? atoi(cfg_get("MKW_ASTC_PROBE_LEVEL")) : -1;
+    int do_probe = probe == (int)dlevel && layers == 1 && w * h <= 64;
+
+    if (!do_probe && total < ASTC_BATCH_DIRECT_MIN && layers <= ASTC_BATCH_MAX_REGIONS) {
+        plat_once(&astc_batch_once, astc_batch_init, NULL);
+        for (;;) {
+            plat_mutex_lock(&astc_batch_lock);
+            int need_flush = astc_ab.n && (
+                astc_ab.dst_img != dst->image || astc_ab.aspect != aspect ||
+                astc_ab.bw != f.astc_bw || astc_ab.bh != f.astc_bh ||
+                astc_ab.srgb != f.astc_srgb || astc_ab.bc7 != bc7 ||
+                astc_ab.n + layers > ASTC_BATCH_MAX_REGIONS ||
+                astc_ab.bytes + total > ASTC_BATCH_MAX_BYTES ||
+                astc_batch_overlaps(&astc_ab, dlevel, dlayer, layers, dx, dy, w, h));
+            if (need_flush) {
+                plat_mutex_unlock(&astc_batch_lock);
+                astc_batch_flush_impl(0);
+                continue;
+            }
+            if (!astc_ab.n) {
+                astc_ab.dst_img = dst->image;
+                astc_ab.aspect = aspect;
+                astc_ab.bw = f.astc_bw;
+                astc_ab.bh = f.astc_bh;
+                astc_ab.srgb = f.astc_srgb;
+                astc_ab.bc7 = bc7;
+                astc_ab.level_mask = 0;
+                astc_ab.min_layer = UINT32_MAX;
+                astc_ab.max_layer = 0;
+                astc_ab.bytes = 0;
+            }
+            size_t need_raw = astc_ab.bytes + total;
+            if (need_raw > astc_ab.raw_cap) {
+                size_t nc = astc_ab.raw_cap ? astc_ab.raw_cap : (256ull << 10);
+                while (nc < need_raw) nc *= 2;
+                uint8_t *nr = realloc(astc_ab.raw, nc);
+                if (!nr) { plat_mutex_unlock(&astc_batch_lock); return 0; }
+                astc_ab.raw = nr, astc_ab.raw_cap = nc;
+            }
+            uint32_t need_rg = astc_ab.n + layers;
+            if (need_rg > astc_ab.rg_cap) {
+                uint32_t nc = astc_ab.rg_cap ? astc_ab.rg_cap : 128;
+                while (nc < need_rg) nc *= 2;
+                VkAstcRegion *ng = realloc(astc_ab.rg, (size_t)nc * sizeof *ng);
+                if (!ng) { plat_mutex_unlock(&astc_batch_lock); return 0; }
+                astc_ab.rg = ng, astc_ab.rg_cap = nc;
+            }
+            size_t base_off = astc_ab.bytes;
+            uint32_t base_n = astc_ab.n;
+            uint32_t lw = dst->width >> dlevel, lh = dst->height >> dlevel;
+            int ok = 1;
+            for (uint32_t l = 0; l < layers && ok; l++) {
+                ok = !nvn_texels_box(&src->d, level, layer + l, x / f.astc_bw * 16, y / f.astc_bh, 0, rb, rows, src->mem,
+                                     astc_ab.raw + base_off + l * per, rb, 1);
+                astc_ab.rg[base_n + l] = (VkAstcRegion){.src = base_off + l * per, .w = w, .h = h, .slices = 1,
+                                                        .level = dlevel, .layer = dlayer + l,
+                                                        .offset = {dx, dy, 0}, .lw = lw, .lh = lh};
+            }
+            if (ok) {
+                astc_ab.bytes = need_raw;
+                astc_ab.n = need_rg;
+                astc_ab.level_mask |= 1u << (dlevel & 31);
+                if (dlayer < astc_ab.min_layer) astc_ab.min_layer = dlayer;
+                if (dlayer + layers - 1 > astc_ab.max_layer) astc_ab.max_layer = dlayer + layers - 1;
+                __atomic_store_n(&astc_pending, 1, __ATOMIC_RELEASE);
+            }
+            plat_mutex_unlock(&astc_batch_lock);
+            static volatile int32_t n_logged_b;
+            if (plat_inc32(&n_logged_b) <= 8)
+                rt_log("vk: ASTC %ux%u (fmt %#x) level %u layer %u x%u -> BC7 level %u layer %u at %d,%d: %s", w, h, src->d.format,
+                       level, layer, layers, dlevel, dlayer, dx, dy, ok ? "batched" : "failed");
+            return ok;
+        }
+    }
+
+    // Large (>= 4 MiB) or probed copy: flush any pending small-tile batch first, then write directly into staging.
+    if (vk_texture_astc_pending()) astc_batch_flush_impl(0);
+    VkAstcRegion ar_stk[16];
+    VkAstcRegion *ar = layers <= 16 ? ar_stk : calloc(layers, sizeof *ar);
     if (!ar) return 0;
     vk_upload_flush_over(64ull << 20);
     VkBuffer sb;
     uint8_t *stg;
-    VkCommandBuffer cb = vk_upload_begin_staging(per * layers, &sb, (void **)&stg);
+    VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
     int ok = 1;
     for (uint32_t l = 0; l < layers && ok; l++) {
         ok = !nvn_texels_box(&src->d, level, layer + l, x / f.astc_bw * 16, y / f.astc_bh, 0, rb, rows, src->mem,
@@ -443,19 +659,14 @@ int vk_texture_astc_copy(const tex_t *src, uint32_t level, uint32_t layer, uint3
         ar[l] = (VkAstcRegion){.src = l * per, .w = w, .h = h, .slices = 1, .level = dlevel, .layer = dlayer + l,
                                .offset = {dx, dy, 0}, .lw = dst->width >> dlevel, .lh = dst->height >> dlevel};
     }
-    // MKW_ASTC_PROBE_LEVEL=<n> (diagnosis): the first copies into level n read back the decoded texels and log them with
-    // the source's first block (the bushes' level 11 of the terrain arrays sampled black, 01/11/2026).
-    static int probe = -2;
-    static volatile int32_t n_probed;
-    if (probe == -2) probe = cfg_get("MKW_ASTC_PROBE_LEVEL") ? atoi(cfg_get("MKW_ASTC_PROBE_LEVEL")) : -1;
     VkBuffer rbuf = VK_NULL_HANDLE;
     VmaAllocation ralloc = NULL;
     uint8_t *rmap = NULL;
-    if (ok && probe == (int)dlevel && layers == 1 && w * h <= 64 && plat_inc32(&n_probed) <= 6)
+    if (ok && do_probe && plat_inc32(&n_probed) <= 6)
         rmap = vk_staging((VkDeviceSize)w * h * 4, &rbuf, &ralloc);
     if (ok) {
         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        ok = vk_astc_record(cb, sb, per * layers, ar, (int)layers, f.astc_bw, f.astc_bh, f.astc_srgb, dst->image, aspect, bc7,
+        ok = vk_astc_record(cb, sb, total, ar, (int)layers, f.astc_bw, f.astc_bh, f.astc_srgb, dst->image, aspect, bc7,
                             rbuf);
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
     }
@@ -474,7 +685,11 @@ int vk_texture_astc_copy(const tex_t *src, uint32_t level, uint32_t layer, uint3
                w, h, hex, sum[0] / (w * h), sum[1] / (w * h), sum[2] / (w * h), sum[3] / (w * h));
         vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
     }
-    free(ar);
+    if (ar != ar_stk) free(ar);
+    plat_once(&astc_batch_once, astc_batch_init, NULL);
+    plat_mutex_lock(&astc_batch_lock);
+    astc_stat_direct++;
+    plat_mutex_unlock(&astc_batch_lock);
     static volatile int32_t n_logged;
     if (plat_inc32(&n_logged) <= 8)
         rt_log("vk: ASTC %ux%u (fmt %#x) level %u layer %u x%u -> BC7 level %u layer %u at %d,%d: %s", w, h, src->d.format,

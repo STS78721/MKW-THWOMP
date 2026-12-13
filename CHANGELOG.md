@@ -6,7 +6,46 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.3.4)
+(empty — next work after 0.3.5)
+
+## MKW-THWOMP 0.3.5 — Frame-Time Overhaul & Special Cup Crash Fix
+
+Major smoothness, shader-warming, and stability release eliminating the main sources of mid-race and Free Roam micro-stutters and permanently fixing the NVIDIA Special Cup / Shell Cup `instruction pointer invalid` GPU crash for both fresh setups and existing installations, while preserving 100% `mkwgame.id` (`0b58f80e2b894c32`) ABI compatibility for instant in-place upgrades.
+
+### Highlights
+
+- **Fixed NVIDIA Special Cup / Shell Cup / Sky-High Sundae GPU Faults (Compile-Time + Runtime Protection):**
+  - Updated bundled `st-recomp.exe` (`st-sm86-spirv`) to rewrite `GLSL.std.450 SAbs(x)` and `SMax(x, -x)` into bit-exact `x * ((x >> 31) | 1)` in 32-bit signed integer arithmetic, avoiding the NVIDIA `610–621` driver `IABS` `instruction pointer invalid` GPU fault on particle/effect shaders.
+  - Added the identical runtime SPIR-V guard inside `vk_spirv_patch.c` (NVIDIA `0x10de` GPUs only; overrideable via `MKW_NV_IABS_FIX`) so **existing `0.3.1–0.3.4` installs upgrading in-place get the Special Cup crash fix automatically without deleting `spirv/` or re-running Setup**, while AMD/Intel/Adreno GPUs are untouched.
+- **Piggybacked Zero-Round-Trip Async Readbacks (`wb_at_fence`):**
+  - Eliminated periodic 1-second (`59-frame`) `53–95 ms` main-thread hitches during Free Roam and water-heightmap/pitch-target readbacks by piggybacking `vkCmdCopyImageToBuffer` directly onto the rendering submission's command buffer into reusable host-cached readback buffers (`14–38 ms → 0.094 ms` average, `0` sync fallbacks across 58,800+ calls).
+- **Open-World Terrain Streaming & Parallel Replay Overhaul:**
+  - **Coalesced ASTC→BC7 Tile Batching (`AstcBatch`):** Batches consecutive small/medium sparse terrain tile copies targeting the same array image (`78×` fewer staging buffer allocations, GPU barriers, and mid-frame upload submits), uses `128`-entry stack buffers in `vk_astc.c`, and raises `UPLOAD_CALLS` to `512`.
+  - **Eliminated Phantom 85 MiB ASTC Uploads in Parallel Replay (`vk_exec_par.c`):** Skips creating unused Vulkan source images during parallel replay planning when `astc_into_sparse()` decodes blocks directly from guest memory (`18 → 0` phantom `8192×8192` images and double GPU decodes).
+  - **GPU-Safe Vulkan 1.4 `hostImageCopy` Gating:** On discrete GPUs, `hostImageCopy` now requires `identicalMemoryTypeRequirements == VK_TRUE`, full ReBAR (`>= 512 MiB`), and no Streamline Vulkan interposition — eliminating `53 GiB` / `13–43 ms` NVIDIA PCIe BAR (`type 4`) allocation stalls and protecting non-ReBAR cards, while keeping Vulkan 1.4 `maintenance5`/`maintenance6`/`pushDescriptor`/`indexTypeUint8` active on all 1.4 GPUs and UMA fast paths active on iGPUs/Steam Deck.
+  - **VRAM-Safe `MKW_ASTC_BC1` Auto (`>= 10 GiB`):** Automatically skips CPU `astc_alpha_one` decode stalls (`~1.2 s` per session) on `>= 10 GiB` discrete GPUs (keeping GPU BC7 direct), while keeping `BC1` compression enabled on `<= 8 GiB` GPUs and iGPUs to preserve VRAM headroom.
+- **Shader & Pipeline Prewarm, Present Drains & Async Saves:**
+  - **Offline GPL + Compute Driver-Cache Prewarm (`--warm-shaders`) & Persistent `pipeline-extra-keys.bin`:** Adds lock-free compute pipeline builds, persists Mesh & Compute pipeline keys alongside existing `pipeline-keys.bin`, and prewarms all stages cleanly at boot (`17.5×` faster warm boot).
+  - **Fence-Tracked `pool_fini` & Range-Targeted Present Drains:** Eliminated `12+ s` of `pool_fini` queue-idle waits and `579k+` unconditional DLSS/MFG present drains across `RI_RELEASE` and `vk_be_pool_map_virtual`.
+  - **Free Roam Pipeline-Cache Autosave Throttling:** Eliminates `35–54 ms` `vkGetPipelineCacheData` driver-lock hitches every 20 s during open-world driving (saves quickly when the F1 menu is open, throttles outside menus to `>= 64` new pipelines & `>= 120 s`, and always saves cleanly on exit).
+  - **Async Coalesced Save Commits (`fs_host.c`):** Moves `FlushFileBuffers` and save directory swaps off the game thread and coalesces burst commits after races/unlocks (`250–326 ms → ~1 ms` on the game thread).
+- **UI & Experimental Extras:**
+  - **F1 Graphics Menu (`Detail distance`):** Added an explicit note clarifying that **Console (`2x`)** is Switch 2's baseline and **Very high (`4x`)** is very taxing even for high-end systems.
+  - **Experimental Native Pure-Vulkan Frame Warp (Off by Default):** Opt-in via `MKW_FRAMEWARP=1` (`0` by default; `~0.09 ms` GPU cost at 4K).
+
+### Tested
+
+- **Hardware probes (`MKW_VK_VALIDATION=1`):** `--probe-vkexec` (10/10 passed), `--probe-astc` (14 footprints, 30.27M texels bit-exact), `--probe-vkmem` (343 deswizzle + 41 GPU checks), and `--probe-fs` (206,332 files + all 6 crash-recovery steps) — **`0` validation errors**.
+- **Runtime SPIR-V NVIDIA `IABS` guard:** Verified against `spirv-val` (`exit 0`, all `SAbs` / `SMax(x, -x)` rewritten, idempotent).
+- **Universal SSE4.2 (`x86-64-v2`) audit:** Audited all 261 compiled runtime object files (`0` unguarded AVX/AVX2/BMI instructions).
+- **17-minute (59,557-frame) live playtest (4K DLSS-P + DLSS-G, RTX 5070 Ti):** Zero crashes (including Special Cup & full-screen cutscenes), five full 60 s gameplay windows with `0` frames over 25 ms (`60.0 fps` mean, `58.0–58.8 fps` 1% lows), `58,800` `wb_small` calls (`0` sync, `0.094 ms` avg).
+- **Repository & CI test suite:** `105 passed, 0 failed` (`pytest`), `ruff check` clean, `tools/git/cfg_rows.py` clean, `tools/docs/check.py` clean.
+
+### Install & Update
+
+- **From `0.3.4`, `0.3.3`, `0.3.2`, `0.3.1`, `0.3.0`, or earlier:** Open the start screen (or run `mkw.exe --launcher`) to install **`0.3.5`** automatically, or extract `SteelTemple-MKW-THWOMP-0.3.5-Update.zip` over your game folder — your saves (`profile/`), settings (`mkw.ini`), `mkwgame.dll`, and `spirv/` stay intact and compatible.
+- **New Install:** Run `SteelTemple-MKW-THWOMP-0.3.5-Full-Setup-Wizard.exe` (no admin required), open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) dump, press **Set up**, and click **Play**.
+- **Portable:** Extract `SteelTemple-MKW-THWOMP-0.3.5-Portable-StandAlone.zip` anywhere and launch `mkw.exe`.
 
 ## MKW-THWOMP 0.3.4 — Mario Kart World v1.9.0 Support
 

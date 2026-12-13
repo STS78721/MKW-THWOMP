@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
+#include "host.h"
+#include "platform/platform.h"
 #include "vk.h"
 #include "vk_spirv_patch.h"
 
@@ -162,7 +165,7 @@ uint32_t *spirv_add_outputs(const uint32_t *w, uint64_t n, uint32_t missing, con
 //  - the CullDistance[1] member of gl_PerVertex next to ClipDistance[8] (Declarations.cs CreatePerVertexStructType):
 //    9 distances exceed maxCombinedClipAndCullDistances (8 on the RX 9070). Ryujinx never accesses CullDistance; the
 //    member goes when it is the struct's last and no access chain selects it.
-uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
+static uint32_t *spirv_fixup_base(const uint32_t *w, uint64_t n, uint64_t *out_n) {
     enum { OP_EXTENSION = 10, OP_CAPABILITY = 17, OP_MEMBER_NAME = 6, OP_EXECUTION_MODE = 16, OP_TYPE_ARRAY = 28,
            OP_TYPE_STRUCT = 30, OP_CONSTANT = 43, OP_MEMBER_DECORATE = 72, OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66,
            OP_BEGIN_INTERLOCK = 5364, OP_END_INTERLOCK = 5365, CAP_SAMPLE_INTERLOCK = 5363, CAP_PIXEL_INTERLOCK = 5378,
@@ -230,6 +233,180 @@ uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
 out:
     free(val), free(elem), free(len), free(pointee), free(var_type);
     return o;
+}
+
+// NVIDIA 610-621 driver workaround (Special Cup / Shell Cup / Sky-High Sundae "instruction pointer invalid" GPU fault):
+// nvgpucomp64 miscompiles GLSL.std.450 SAbs(x) and SMax(x, -x) into a buggy IABS codegen path in particle/effect shaders.
+// Rewriting both to `x * ((x >> 31) | 1)` in 32-bit signed int is bit-exact for all 2^32 integers (including INT32_MIN)
+// and protects both fresh setups and existing spirv/ caches on NVIDIA without touching AMD/Intel/Adreno GPUs.
+static int nv_iabs_fix_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_NV_IABS_FIX");
+        if (e && *e) on = atoi(e) != 0;
+        else {
+            VkCtx *c = vk_ctx();
+            on = (c && c->props.vendorID == 0x10de) ? 1 : 0;
+        }
+    }
+    return on;
+}
+
+static uint32_t iabs_strip_bitcast(const uint32_t *bc, uint32_t bound, uint32_t id) {
+    for (int step = 0; step < 8 && id < bound; step++) {
+        uint32_t s = bc[id];
+        if (!s || s == id) break;
+        id = s;
+    }
+    return id;
+}
+
+static int iabs_is_neg_of(const uint32_t *bc, const uint32_t *sneg, uint32_t bound, uint32_t neg_cand, uint32_t pos_cand) {
+    uint32_t nr = iabs_strip_bitcast(bc, bound, neg_cand);
+    uint32_t pr = iabs_strip_bitcast(bc, bound, pos_cand);
+    if (nr >= bound || !sneg[nr]) return 0;
+    return iabs_strip_bitcast(bc, bound, sneg[nr]) == pr;
+}
+
+static uint32_t *spirv_fix_nv_iabs(const uint32_t *w, uint64_t n, uint64_t *out_n) {
+    enum {
+        OP_EXT_INST_IMPORT = 11, OP_EXT_INST = 12, OP_CONSTANT = 43, OP_CONSTANT_NULL = 46,
+        OP_BITCAST = 124, OP_S_NEGATE = 126, OP_I_SUB = 130, OP_I_MUL = 132,
+        OP_SHIFT_RIGHT_ARITHMETIC = 195, OP_BITWISE_OR = 197,
+        GLSL_S_ABS = 5, GLSL_S_MAX = 42,
+    };
+    if (!nv_iabs_fix_on() || n < 5) return NULL;
+    uint32_t bound = w[3];
+    if (!bound || bound >= (1u << 22)) return NULL;
+
+    // Fast zero-alloc pre-scan: bail out immediately if there is no i32 SAbs or SMax in this module.
+    uint32_t glsl_ext = 0, ty_i32 = 0, c31 = 0, c1 = 0;
+    uint64_t fn_at = 0;
+    int cand = 0;
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        if (!l || i + l > n) return NULL;
+        const uint32_t *a = w + i + 1;
+        if (!fn_at) {
+            if (op == OP_EXT_INST_IMPORT && l >= 5 && !strncmp((const char *)&a[1], "GLSL.std.450", (l - 2) * 4))
+                glsl_ext = a[0];
+            else if (op == SPV_OP_TYPE_INT && l == 4 && a[1] == 32 && a[2] == 1)
+                ty_i32 = a[0];
+            else if (op == OP_CONSTANT && l == 4 && ty_i32 && a[0] == ty_i32) {
+                if (a[2] == 31) c31 = a[1];
+                else if (a[2] == 1) c1 = a[1];
+            } else if (op == SPV_OP_FUNCTION)
+                fn_at = i;
+        } else if (op == OP_EXT_INST && l >= 6 && ty_i32 && glsl_ext && a[0] == ty_i32 && a[2] == glsl_ext &&
+                   ((a[3] == GLSL_S_ABS && l == 6) || (a[3] == GLSL_S_MAX && l == 7))) {
+            cand = 1;
+        }
+        i += l;
+    }
+    if (!cand || !fn_at) return NULL;
+
+    uint8_t *is_zero = calloc(bound, 1);
+    uint32_t *bc = calloc(bound, sizeof *bc);
+    uint32_t *sneg = calloc(bound, sizeof *sneg);
+    uint32_t *o = NULL;
+    if (!is_zero || !bc || !sneg) goto out;
+
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        const uint32_t *a = w + i + 1;
+        if (i < fn_at) {
+            if (op == OP_CONSTANT && l == 4 && a[1] < bound && a[2] == 0) is_zero[a[1]] = 1;
+            else if (op == OP_CONSTANT_NULL && l == 3 && a[1] < bound) is_zero[a[1]] = 1;
+        } else {
+            if (op == OP_BITCAST && l == 4 && a[1] < bound) bc[a[1]] = a[2];
+            else if (op == OP_S_NEGATE && l == 4 && a[1] < bound) sneg[a[1]] = a[2];
+            else if (op == OP_I_SUB && l == 5 && a[1] < bound && a[2] < bound && is_zero[a[2]]) sneg[a[1]] = a[3];
+        }
+        i += l;
+    }
+
+    uint64_t matches = 0;
+    for (uint64_t i = fn_at; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        const uint32_t *a = w + i + 1;
+        if (op == OP_EXT_INST && l >= 6 && a[0] == ty_i32 && a[2] == glsl_ext) {
+            if (a[3] == GLSL_S_ABS && l == 6) matches++;
+            else if (a[3] == GLSL_S_MAX && l == 7 &&
+                     (iabs_is_neg_of(bc, sneg, bound, a[5], a[4]) || iabs_is_neg_of(bc, sneg, bound, a[4], a[5])))
+                matches++;
+        }
+        i += l;
+    }
+    if (!matches) goto out;
+
+    uint32_t new_bound = bound;
+    uint32_t head[8];
+    int nh = 0;
+    if (!c31) {
+        c31 = new_bound++;
+        head[nh++] = 4u << 16 | OP_CONSTANT, head[nh++] = ty_i32, head[nh++] = c31, head[nh++] = 31u;
+    }
+    if (!c1) {
+        c1 = new_bound++;
+        head[nh++] = 4u << 16 | OP_CONSTANT, head[nh++] = ty_i32, head[nh++] = c1, head[nh++] = 1u;
+    }
+
+    o = malloc((n + (uint64_t)nh + matches * 9) * 4);
+    if (!o) goto out;
+    memcpy(o, w, 5 * 4);
+    uint64_t on = 5;
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        const uint32_t *a = w + i + 1;
+        if (i == fn_at && nh) {
+            memcpy(o + on, head, (size_t)nh * 4);
+            on += (uint64_t)nh;
+        }
+        uint32_t x_id = 0;
+        if (i >= fn_at && op == OP_EXT_INST && l >= 6 && a[0] == ty_i32 && a[2] == glsl_ext) {
+            if (a[3] == GLSL_S_ABS && l == 6) x_id = a[4];
+            else if (a[3] == GLSL_S_MAX && l == 7) {
+                if (iabs_is_neg_of(bc, sneg, bound, a[5], a[4])) x_id = a[4];
+                else if (iabs_is_neg_of(bc, sneg, bound, a[4], a[5])) x_id = a[5];
+            }
+        }
+        if (x_id) {
+            uint32_t res_id = a[1];
+            uint32_t sgn_id = new_bound++;
+            uint32_t mul_sgn_id = new_bound++;
+            o[on++] = 5u << 16 | OP_SHIFT_RIGHT_ARITHMETIC, o[on++] = ty_i32, o[on++] = sgn_id, o[on++] = x_id, o[on++] = c31;
+            o[on++] = 5u << 16 | OP_BITWISE_OR, o[on++] = ty_i32, o[on++] = mul_sgn_id, o[on++] = sgn_id, o[on++] = c1;
+            o[on++] = 5u << 16 | OP_I_MUL, o[on++] = ty_i32, o[on++] = res_id, o[on++] = x_id, o[on++] = mul_sgn_id;
+        } else {
+            memcpy(o + on, w + i, l * 4);
+            on += l;
+        }
+        i += l;
+    }
+    o[3] = new_bound;
+    *out_n = on;
+    static volatile int32_t logged_iabs;
+    if (!plat_xchg32(&logged_iabs, 1))
+        rt_log("vk: NVIDIA IABS SPIR-V runtime guard active (rewrote SAbs/SMax(x,-x) for existing shader caches; MKW_NV_IABS_FIX)");
+out:
+    free(is_zero), free(bc), free(sneg);
+    return o;
+}
+
+uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
+    uint64_t n1 = n;
+    uint32_t *o1 = spirv_fixup_base(w, n, &n1);
+    const uint32_t *cur = o1 ? o1 : w;
+    uint64_t cur_n = o1 ? n1 : n;
+    uint64_t n2 = 0;
+    uint32_t *o2 = spirv_fix_nv_iabs(cur, cur_n, &n2);
+    if (o2) {
+        free(o1);
+        *out_n = n2;
+        return o2;
+    }
+    if (o1) *out_n = n1;
+    return o1;
 }
 
 // True when the module declares a GroupNonUniform* or SubgroupBallot-style capability (lane masks assume 32 lanes).

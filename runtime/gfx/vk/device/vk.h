@@ -521,6 +521,11 @@ typedef struct {
 int vk_texture_astc_copy(const tex_t *src, uint32_t level, uint32_t layer, uint32_t layers, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const VkTexImage *dst, VkImageAspectFlags aspect, uint32_t dlevel,
                          uint32_t dlayer, int32_t dx, int32_t dy, int bc7);
+int vk_texture_astc_pending(void);
+void vk_texture_astc_flush(void);
+void vk_texture_astc_flush_in_upload(void);
+void vk_texture_astc_flush_image(VkImage img);
+void vk_texture_astc_shutdown(void);
 void vk_exec_recent_log(void);   // the last programs drawn or dispatched with (vk_exec_dstat.c), at a device loss
 // GPU breadcrumbs (diag/vk_crumbs.c, VK_AMD_buffer_marker): a start and an end mark around each upload batch, render
 // pass and dispatch, and at a device loss the last started and finished of each with what it was.
@@ -587,6 +592,7 @@ void vk_texture_storage_bound_locked(const VkTexImage *img);   // bound as a sto
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
+void vk_texture_record_small_readbacks(VkCommandBuffer cb, uint64_t fence);   // piggyback async image->buffer readbacks on cb
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(int id, uint8_t swz[4]);    // vk_dump: swizzle of the descriptor in slot id
@@ -680,6 +686,7 @@ void rdoc_init(void);                     // runtime/rdoc.c: MKW_RDOC debug capt
 int rdoc_active(void);
 void rdoc_after_present(uint64_t frame);
 void vk_present_drain(void);               // returns once every queued present was submitted to gfx_queue
+void vk_present_drain_range(uint64_t lo, uint64_t size);   // waits only if the queued/active present image falls in [lo, lo+size)
 int vk_replay_async(void);                 // MKW_REPLAY_ASYNC (default 1): submissions replay on the replay thread
 void vk_program_release(const prog_t *p);  // GfxBackend.program_release: vk_pipeline.c; weak no-op in vk_backend.c
 void vk_backend_shutdown(void);            // presents, vk_sync_shutdown, vk_mem_shutdown, vk_shutdown in that order
@@ -771,6 +778,10 @@ void vk_pipeline_async_busy(unsigned *inflight, int *building);
 // cached under the current translator from their stored inputs, and builds every recorded pipeline, on all cores.
 // No-op without vk_pipeline_async_enable, with MKW_PIPE_PREBUILD=0 or with MKW_GPU=null.
 void vk_pipeline_prewarm(void);
+// Offline driver-cache prewarm (mkw --warm-shaders): compiles GPL stage libraries (VS/FS) and compute pipelines for
+// every prepared SPIR-V under spirv/ using a temporary cache so the GPU driver's disk cache is hot without bloating
+// pipeline-cache.bin. Returns 0 on success.
+int vk_pipeline_warm_spirv(void);
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info);
 // The same with the program's FIRST_STORE set (gfx_shader_first_store): 1 only the first invocation's stores, 2 all
 // but them; same layout as vk_pipeline_compute's

@@ -49,6 +49,11 @@ typedef struct Tex {
     uint8_t sparse;               // a Vulkan sparse image whose tiles follow the game's MapVirtual (vk_sparse.c)
     VkSparseTail sparse_tail;      // privately backed small mips; zeroed at image initialization, without touching shared tiles
     uint64_t use;                 // MKW_GPU_GUARD: newest submission part that looked it up (vk_guard_note)
+    uint64_t rb_fence;            // fence of piggybacked async readback recorded on submission cb (0: none)
+    VkBuffer rb_buf;              // reusable host-cached staging buffer for piggybacked wb_at_fence readback
+    VmaAllocation rb_alloc;
+    uint8_t *rb_map;
+    size_t rb_size;
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the

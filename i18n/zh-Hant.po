@@ -330,10 +330,14 @@ msgctxt "UI_MENU_DETAIL"
 msgid "Detail distance"
 msgstr "細節距離"
 
+#, fuzzy
+#| msgid ""
+#| "How far objects keep their detailed models before switching to simpler ones. Console is the "
+#| "Switch 2's. Impact on frame rate: low."
 msgctxt "UI_MENU_DETAIL_DESC"
 msgid ""
-"How far objects keep their detailed models before switching to simpler ones. Console is the "
-"Switch 2's. Impact on frame rate: low."
+"How far objects keep their detailed models before switching to simpler ones. Console (2x) is the "
+"Switch 2's. Note: Very high (4x) is very taxing, even for high-end systems."
 msgstr "物件在多遠的距離內保持精細模型，超過後會切換為更簡單的模型。「主機」為 Switch 2 的設定。對幀率的影響：小。"
 
 msgctxt "UI_MENU_DETAIL_LOW"
@@ -1949,9 +1953,9 @@ msgstr "無法選擇此遊戲資料夾。在 Windows 上，請選擇不含換行
 
 msgctxt "UI_LAUNCH_FILES_HELP"
 msgid ""
-"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0, 1.8.0 or 1.9.0, "
-"dumped from your console (the exefs and romfs folders). The setup checks its version, builds the "
-"game code on this computer and translates the shaders."
+"The game does not come with the port: it needs your own copy of Mario Kart World 1.0.0, 1.8.0 or "
+"1.9.0, dumped from your console (the exefs and romfs folders). The setup checks its version, "
+"builds the game code on this computer and translates the shaders."
 msgstr ""
 "本移植版不附帶遊戲：需要你自己從主機中傾印的 Mario Kart World 1.0.0/1.8.0/1.9.0 副本（exefs 和 romfs "
 "資料夾）。設定過程會檢查其版本，在這台電腦上建置遊戲程式碼，並轉換著色器。"
@@ -2023,7 +2027,8 @@ msgstr "%s 已加密：遊戲的 exefs 必須先解密"
 #. %s: the build id of the player's exefs/main (hexadecimal).
 msgctxt "UI_SETUP_ERR_VERSION"
 msgid ""
-"the game is not Mario Kart World 1.0.0, 1.8.0 or 1.9.0 (build id %s): only those versions are supported"
+"the game is not Mario Kart World 1.0.0, 1.8.0 or 1.9.0 (build id %s): only those versions are "
+"supported"
 msgstr "遊戲不是 Mario Kart World 1.0.0/1.8.0/1.9.0（建置 ID %s）：僅支援 1.0.0/1.8.0/1.9.0"
 
 #. %s: how many files the player's RomFS has.

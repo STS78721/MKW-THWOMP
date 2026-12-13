@@ -106,6 +106,7 @@ static void collect_locked(VkCtx *c) {
 VkCommandBuffer vk_upload_begin(void) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
+    if (!depth && vk_texture_astc_pending()) vk_texture_astc_flush_in_upload();
     VkCtx *c = vk_ctx();
     if (!c) rt_fatal("vk: upload before vk_init");
     depth++;
@@ -164,7 +165,7 @@ void vk_upload_work(uint64_t texels) {
 // took 47-50 ms, for a few bytes, in the first frame after a save load. Larger buffers than a block go to the default
 // pool.
 #define STG_BLOCK (64ull << 20)
-#define STG_MIN_BLOCKS 2
+#define STG_MIN_BLOCKS 4
 static VmaPool stg_pool;
 static int stg_pool_tried;
 
@@ -194,18 +195,30 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
         plat_rmutex_lock(&cmd_lock);
         if (!stg_pool_tried) {
             uint32_t type;
-            VmaPoolCreateInfo pi = {.blockSize = STG_BLOCK, .minBlockCount = STG_MIN_BLOCKS};
+            size_t min_blocks = 2;
+            VmaPoolCreateInfo pi = {.blockSize = STG_BLOCK, .minBlockCount = min_blocks};
             if (vmaFindMemoryTypeIndexForBufferInfo(c->vma, &bi, &aci, &type) == VK_SUCCESS) {
+                // Keep 4x64 MiB (256 MiB) staging blocks on >= 12 GiB host-visible heaps to avoid type-4
+                // vkAllocateMemory stalls during track texture streaming bursts; stay at 2x64 MiB on smaller systems.
+                uint32_t hi = c->mem_props.memoryTypes[type].heapIndex;
+                if (c->mem_props.memoryHeaps[hi].size >= (12ull << 30)) min_blocks = STG_MIN_BLOCKS;
                 pi.memoryTypeIndex = type;
+                pi.minBlockCount = min_blocks;
                 if (vmaCreatePool(c->vma, &pi, &stg_pool) != VK_SUCCESS) stg_pool = NULL;
             }
-            rt_log("vk: staging pool %s (%d blocks of %llu MiB kept)", stg_pool ? "created" : "unavailable: default pool",
-                   STG_MIN_BLOCKS, (unsigned long long)(STG_BLOCK >> 20));
+            rt_log("vk: staging pool %s (%zu blocks of %llu MiB kept)", stg_pool ? "created" : "unavailable: default pool",
+                   min_blocks, (unsigned long long)(STG_BLOCK >> 20));
             __atomic_store_n(&stg_pool_tried, 1, __ATOMIC_RELEASE);
         }
         plat_rmutex_unlock(&cmd_lock);
     }
-    if (stg_pool && bi.size <= STG_BLOCK / 2) aci.pool = stg_pool;
+    // Non-blocking fence poll before allocating so completed upload batches immediately return blocks to stg_pool.
+    if (ninflight) {
+        plat_rmutex_lock(&cmd_lock);
+        retire(c, 0);
+        plat_rmutex_unlock(&cmd_lock);
+    }
+    if (stg_pool && bi.size <= STG_BLOCK) aci.pool = stg_pool;
     VmaAllocationInfo info;
     VkBuffer b;
     VmaAllocation a;
@@ -292,7 +305,7 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
 // batches took 170-430 ms per ~67 M texels, and 752-1 112 ms with 642 textures (MKW_UPLOAD_TIME up1, up2; each a full
 // barrier, the GPU-only ones a clear of the whole image). Not inside a vk_upload_begin.
 #define UPLOAD_TEXELS (64ull << 20)
-#define UPLOAD_CALLS 128
+#define UPLOAD_CALLS 512
 void vk_upload_flush_over(VkDeviceSize limit) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
@@ -305,6 +318,7 @@ void vk_upload_flush_over(VkDeviceSize limit) {
 uint64_t vk_upload_flush(int wait) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
+    if (!depth && vk_texture_astc_pending()) vk_texture_astc_flush_in_upload();
     VkCtx *c = vk_ctx();
     uint64_t seq = next_seq;
     if (c && open_active) {

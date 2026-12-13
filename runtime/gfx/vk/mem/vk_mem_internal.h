@@ -37,6 +37,7 @@ typedef struct PoolRec {
     VPage *pt;                         // POOL_VIRT: size / 64 KiB entries
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
+    volatile uint64_t last_fence;         // newest timeline value (issued + 1) of a submission that resolved this pool
     uint64_t use;                      // MKW_GPU_GUARD: newest submission part that resolved it (vk_guard_note)
     // MKW_TRACE=perf dirty census (vk_mem_dirty_submit), replay thread under the submit lock only:
     uint32_t bound_sub;                // last submit that bound it as a buffer (dirty_sub), 0 never

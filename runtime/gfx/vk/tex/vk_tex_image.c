@@ -471,7 +471,23 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     // image 0.0039 -> 0.0063 from the game's (bca5), no GPU fault at the default 768 MiB of tiles. run-race41 hung
     // the GPU with it and MKW_SPARSE_MIB=1024 (31/10/2026).
     static int bc1_on = -1;
-    if (bc1_on < 0) bc1_on = !cfg_get("MKW_ASTC_BC1") || !*cfg_get("MKW_ASTC_BC1") || atoi(cfg_get("MKW_ASTC_BC1"));
+    if (bc1_on < 0) {
+        const char *e = cfg_get("MKW_ASTC_BC1");
+        if (e && *e) bc1_on = atoi(e) != 0;
+        else {
+            // Auto: BC1 saves ~250-400 MiB VRAM on <= 8 GiB GPUs / iGPUs, whereas astc_alpha_one decodes 14,000+ ASTC
+            // images on the CPU inside create_tex() (~1.2 s of replay-thread stutter). On >= 10 GiB discrete GPUs,
+            // keep GPU-encoded BC7 directly for higher texture quality and zero CPU decode stalls.
+            VkDeviceSize vram = 0;
+            for (uint32_t h = 0; h < c->mem_props.memoryHeapCount; h++)
+                if ((c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                    c->mem_props.memoryHeaps[h].size > vram)
+                    vram = c->mem_props.memoryHeaps[h].size;
+            bc1_on = !(c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && vram >= (10ull << 30));
+            rt_log("vk: ASTC BC1 auto: %s (VRAM %.0f MiB; MKW_ASTC_BC1 overrides)",
+                   bc1_on ? "on" : "off (BC7 direct)", (double)vram / 1048576.0);
+        }
+    }
     if (f.astc_bc7 && bc1_on) {
         // why an image stays BC7, counted (bc1-t, 08/11/2026: texture memory as without BC1)
         static volatile int32_t why[6], alpha_one;   // BC1, 4096 or more, no CPU storage, GPU-only, sparse, alpha
@@ -594,7 +610,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     }
     int host_copy = 0;
     if (c->has_host_image_copy && !ds && samples == 1 && !block_views && !sparse_cand && tex_mirrored(t) &&
-        !nvn_gpu_only(k->addr)) {
+        !nvn_gpu_only(k->addr) && !(f.astc_bw && vk_astc_gpu()) && L.size <= (4ull << 20) &&
+        !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        !(d->flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
         VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 fp2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
         vkGetPhysicalDeviceFormatProperties2(c->phys, ci.format, &fp2);

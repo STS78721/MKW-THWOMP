@@ -540,19 +540,43 @@ static int create_device(void) {
             free(dl);
             free(sl);
         }
-        if (!g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !gen_dst)
+        // Compute ReBAR (DEVICE_LOCAL | HOST_VISIBLE) heap size in MiB.
+        VkDeviceSize rebar_bytes = 0;
+        for (uint32_t i = 0; i < g_vk.mem_props.memoryTypeCount; i++) {
+            VkMemoryPropertyFlags f = g_vk.mem_props.memoryTypes[i].propertyFlags;
+            if ((f & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                VkDeviceSize hs = g_vk.mem_props.memoryHeaps[g_vk.mem_props.memoryTypes[i].heapIndex].size;
+                if (hs > rebar_bytes) rebar_bytes = hs;
+            }
+        }
+        uint64_t rebar_mib = (uint64_t)(rebar_bytes >> 20);
+        int is_igpu = (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        // On discrete GPUs, NVIDIA drivers report identicalMemoryTypeRequirements=0, which forces images with
+        // VK_IMAGE_USAGE_HOST_TRANSFER_BIT out of DEVICE_LOCAL (type 1 / vk_tex_pool) onto PCIe BAR (type 4),
+        // causing 13-43 ms vkAllocateMemory stalls and spilling to System RAM (8-16 FPS) on 256 MiB non-ReBAR cards.
+        // Only enable host_image_copy on discrete GPUs when identicalMemoryTypeRequirements==VK_TRUE, full ReBAR
+        // (>= 512 MiB), and Streamline is not interposing Vulkan. Override via MKW_VK14_HOST_COPY=1|0.
+        int hic_want = is_igpu || (hicp.identicalMemoryTypeRequirements == VK_TRUE && rebar_mib >= 512 && !vk_dlss_wanted());
+        const char *hic_env = getenv("MKW_VK14_HOST_COPY");
+        if (hic_env && *hic_env) hic_want = (*hic_env != '0');
+        if (!g_vk.copy_memory_to_image || !g_vk.transition_image_layout || !gen_dst || !hic_want)
             g_vk.has_host_image_copy = 0;
         // vkCopyImageToMemory performs direct CPU reads from VRAM: fast on UMA/integrated GPUs,
         // but uncached PCIe reads on discrete GPUs stall the replay thread on multi-MiB readbacks.
-        int rb_want = (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        int rb_want = is_igpu;
         const char *rb_env = getenv("MKW_VK14_HOST_READBACK");
         if (rb_env && *rb_env) rb_want = (*rb_env != '0');
         if (g_vk.has_host_image_copy && gen_src && g_vk.copy_image_to_memory && rb_want)
             g_vk.has_host_image_copy_src = 1;
+        if (g_vk.api_version >= VK_API_VERSION_1_4)
+            rt_log("vk: Vulkan 1.4 fast-path active (maintenance5=%d, maintenance6=%d, host_image_copy=%d, host_readback=%d, identical_mem=%d, rebar=%llu MiB)",
+                   g_vk.has_maintenance5, g_vk.has_maintenance6, g_vk.has_host_image_copy, g_vk.has_host_image_copy_src,
+                   (int)(hicp.identicalMemoryTypeRequirements == VK_TRUE), (unsigned long long)rebar_mib);
+    } else if (g_vk.api_version >= VK_API_VERSION_1_4) {
+        rt_log("vk: Vulkan 1.4 fast-path active (maintenance5=%d, maintenance6=%d, host_image_copy=0, host_readback=0)",
+               g_vk.has_maintenance5, g_vk.has_maintenance6);
     }
-    if (g_vk.api_version >= VK_API_VERSION_1_4)
-        rt_log("vk: Vulkan 1.4 fast-path active (maintenance5=%d, maintenance6=%d, host_image_copy=%d, host_readback=%d)",
-               g_vk.has_maintenance5, g_vk.has_maintenance6, g_vk.has_host_image_copy, g_vk.has_host_image_copy_src);
     vk_caps_init(&g_vk);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,

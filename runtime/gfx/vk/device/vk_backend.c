@@ -33,12 +33,13 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, addr, size; } PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
 static int pending, busy, present_thread;
+static uint64_t active_lo, active_hi;
 
 // Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
@@ -56,6 +57,7 @@ static void present_main(void *arg) {
         PresentJob j = job;
         pending = 0;
         busy = 1;
+        active_lo = j.addr, active_hi = j.addr + j.size;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -81,6 +83,7 @@ static void present_main(void *arg) {
                      (unsigned long long)f, (unsigned long long)j.value);
         plat_mutex_lock(&pl);
         busy = 0;
+        active_lo = active_hi = 0;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
@@ -122,6 +125,21 @@ void vk_present_drain(void) {
     perf_end(PERF_DRAIN, p0);
 }
 
+void vk_present_drain_range(uint64_t lo, uint64_t size) {
+    if (!size) {
+        vk_present_drain();
+        return;
+    }
+    uint64_t hi = lo + size;
+    uint64_t p0 = perf_begin();
+    plat_mutex_lock(&pl);
+    while ((pending && (!job.size || (job.addr < hi && job.addr + job.size > lo))) ||
+           (busy && (active_hi <= active_lo || (active_lo < hi && active_hi > lo))))
+        plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+    perf_end(PERF_DRAIN, p0);
+}
+
 // The present after the frame count: resolves the image and hands the blit to the present thread. queued: when the game
 // presented; value: the timeline value queued for this present (asynchronous replay), 0 for the next one (synchronous).
 static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
@@ -154,7 +172,8 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         rt_log("vk: present of NVN format %#x (Vulkan %d) from frame %llu", t->d.format, (int)img->format,
                (unsigned long long)frame);
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+                    .at = at_ns, .queued = queued, .value = value, .addr = (uint64_t)(uintptr_t)t->mem,
+                    .size = t->L.size ? t->L.size : 4096};
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
@@ -336,7 +355,7 @@ static void replay_main(void *arg) {
                          (unsigned long long)it.value);
             free(it.h);
         } else if (it.kind == RI_RELEASE) {
-            vk_present_drain();
+            vk_present_drain_range((uint64_t)(uintptr_t)it.tex->mem, it.tex->L.size ? it.tex->L.size : 4096);
             vk_texture_release(it.tex);
             free((void *)it.tex);
         } else if (it.kind == RI_TEXREG) {
@@ -524,7 +543,7 @@ static void vk_be_pool_fini(pool_t *p) {
         dr_calls[DR_POOL_FINI]++, dr_tcalls[DR_POOL_FINI]++;
         plat_mutex_unlock(&rl);
     }
-    vk_present_drain();
+    vk_present_drain_range((uint64_t)(uintptr_t)p->mem, p->size);
     vk_pool_fini(p);
 }
 // MapVirtual changes the page table at the call, as NVN does on the CPU timeline; the game remaps pages only once the
@@ -543,7 +562,7 @@ static void vk_be_mapv_drain(void) {
 static int vk_be_pool_map_virtual(pool_t *v, int n, const void *requests) {
     vk_sync_start();
     vk_be_mapv_drain();
-    vk_present_drain();
+    vk_present_drain_range((uint64_t)(uintptr_t)v->mem, v->size);
     return vk_pool_map_virtual(v, n, requests);
 }
 // MKW_REG_QUEUED (default 0; a measurement until the flicker it targets is shown gone): texture and sampler slots
@@ -597,7 +616,7 @@ static void vk_be_sampler_register(int id, const samp_par *s) {
 static void vk_be_texture_release(const tex_t *t) {
     vk_sync_start();
     if (!gfx_replay_async()) {
-        vk_present_drain();
+        vk_present_drain_range((uint64_t)(uintptr_t)t->mem, t->L.size ? t->L.size : 4096);
         vk_texture_release(t);
         return;
     }
@@ -747,12 +766,12 @@ static void vk_be_guest_read(uint64_t addr, uint64_t size) {
     vk_present_drain();
     vk_texture_write_back(addr, size);
 }
-// After a fence wait: the value is done, so its replay is too; a later submission the replay records meanwhile marks
-// its targets with a later fence, which write_back_small leaves alone. No drain.
+// After a fence wait: the value is done, so its replay (and any piggybacked wb_at_fence readback) is done too;
+// a later submission the replay records meanwhile marks its targets with a later fence, which write_back_small
+// leaves alone. Small/pitch targets are never the swapchain present image, so no vk_present_drain() needed.
 static void vk_be_cpu_synced(uint64_t fence) {
     if (!vk_texture_small_dirty()) return;
     vk_sync_start();
-    vk_present_drain();
     vk_texture_write_back_small(fence);
 }
 

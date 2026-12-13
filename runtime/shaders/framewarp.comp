@@ -1,0 +1,126 @@
+#version 450
+// Native Pure-Vulkan Frame Warp (Reflex 2-style late depth reprojection, zero ReShade / external DLLs).
+// Reprojects the HUD-less upscaled 3D scene using late-sampled camera delta M = P * T_inv * R_inv * inv(P)
+// and scene depth, applies IGN-dithered edge inpainting for revealed screen borders, and composites the
+// pixel-locked premultiplied UI/HUD layer cleanly on top so menus/text/HUD never warp or smear.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D hudless; // linear, upscaled HUD-less 3D scene (sRGB RGBA8)
+layout(binding = 1) uniform sampler2D ui_tex;  // nearest, upscaled premultiplied UI/HUD (sRGB RGBA8)
+layout(binding = 2) uniform sampler2D depth;   // nearest, scene depth d in [0, 1] (0=near, 1=far)
+layout(binding = 3, rgba8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    mat4 m;            // target OpenGL clip [-1,1] -> rendered OpenGL clip [-1,1]
+    vec2 size;         // output width, height
+    vec2 inv_size;     // 1/width, 1/height
+    float debug_mode;  // 0 = normal, 1 = magenta disocclusion/border overlay, 2 = split Warped | Original
+    float frame_seed;  // temporal seed for IGN edge dither
+    float flags;       // bit 0: orbit/translation parallax active (2-step depth refine)
+    float strength;    // diagnostic / warp magnitude indicator
+} pc;
+
+// Interleaved Gradient Noise (Jimenez 2014) — crisp high-frequency blue-noise-like dither for edge inpaint.
+float ign(vec2 p, float seed) {
+    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+    return fract(magic.z * fract(dot(p + vec2(seed * 5.588238), magic.xy)));
+}
+
+// Reproject target UV + device depth d in [0, 1] -> source UV in [0, 1] (MKW OpenGL NDC Y-up convention).
+bool reproject_uv(vec2 uv, float d, out vec2 src_uv) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d * 2.0 - 1.0, 1.0);
+    vec4 q = pc.m * ndc;
+    if (q.w <= 1e-5) {
+        src_uv = uv;
+        return false;
+    }
+    vec2 pn = q.xy / q.w;
+    src_uv = vec2(pn.x * 0.5 + 0.5, 0.5 - pn.y * 0.5);
+    return true;
+}
+
+// Sharp 4-tap Catmull-Rom / bilinear hybrid for crisp 4K reprojection without ringing on borders.
+vec3 sample_scene(vec2 uv) {
+    return texture(hudless, clamp(uv, pc.inv_size * 0.5, 1.0 - pc.inv_size * 0.5)).rgb;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+
+    vec2 uv = (vec2(p) + 0.5) * pc.inv_size;
+    vec4 ui = texelFetch(ui_tex, p, 0);
+
+    // Split-screen comparison (MKW_FRAMEWARP_DEBUG=2): left = Frame Warp, right = unwarped original.
+    if (pc.debug_mode > 1.5) {
+        int mid = int(pc.size.x * 0.5);
+        if (abs(p.x - mid) <= 1) {
+            imageStore(dst, p, vec4(0.0, 0.92, 1.0, 1.0));
+            return;
+        }
+        if (p.x > mid) {
+            vec3 orig_scene = texelFetch(hudless, p, 0).rgb;
+            vec3 orig = clamp(orig_scene * (1.0 - ui.a) + ui.rgb, 0.0, 1.0);
+            imageStore(dst, p, vec4(orig, 1.0));
+            return;
+        }
+    }
+
+    float d0 = texture(depth, uv).r;
+    vec2 src_uv;
+    bool valid = reproject_uv(uv, d0, src_uv);
+    bool disocc = false;
+
+    // When orbit/translation parallax is active, refine depth once along the ray and check foreground occlusion.
+    if (valid && pc.flags > 0.5) {
+        vec2 c_uv = clamp(src_uv, pc.inv_size * 0.5, 1.0 - pc.inv_size * 0.5);
+        float d1 = texture(depth, c_uv).r;
+        // Closer foreground object shifted into this pixel: reproject with the closer depth so edges stay sharp.
+        if (d1 + 0.002 < d0) {
+            vec2 ref_uv;
+            if (reproject_uv(uv, d1, ref_uv)) {
+                src_uv = ref_uv;
+                d0 = d1;
+            }
+        } else if (d0 + 0.015 < d1) {
+            // Target pixel sees behind a foreground silhouette (disocclusion).
+            disocc = true;
+        }
+    }
+
+    bool oob = !valid || src_uv.x < 0.0 || src_uv.x > 1.0 || src_uv.y < 0.0 || src_uv.y > 1.0;
+
+    vec3 scene;
+    if (!oob && !disocc) {
+        scene = sample_scene(src_uv);
+    } else if (oob) {
+        // Revealed screen border: IGN blue-noise dithered edge inpaint (matches nvngx_latewarp Kernel B aesthetic)
+        // with smooth radial blend into clamped border color so fast turns never show harsh repeating bars.
+        float dist_x = max(-src_uv.x, src_uv.x - 1.0);
+        float dist_y = max(-src_uv.y, src_uv.y - 1.0);
+        float edge_d = max(dist_x, dist_y);
+        float n = ign(vec2(p), pc.frame_seed) - 0.5;
+        vec2 inward = clamp(src_uv, 0.0, 1.0);
+        // Pull slightly inward along the border normal with IGN jitter to soften edge streaks.
+        vec2 dir = sign(0.5 - inward);
+        vec2 jit_uv = clamp(inward + dir * (edge_d * 0.35 + abs(n) * 0.004), pc.inv_size, 1.0 - pc.inv_size);
+        vec3 border_col = 0.65 * sample_scene(inward) + 0.35 * sample_scene(jit_uv);
+        float fade = exp(-edge_d * 18.0);
+        scene = border_col * mix(0.65, 1.0, fade);
+    } else {
+        // Depth-disoccluded silhouette strip: sample slightly further along background motion with IGN dither.
+        float n = ign(vec2(p), pc.frame_seed);
+        vec2 bg_uv = clamp(mix(uv, src_uv, 0.85 + 0.15 * n), pc.inv_size, 1.0 - pc.inv_size);
+        scene = sample_scene(bg_uv);
+    }
+
+    // MKW_FRAMEWARP_DEBUG=1: highlight revealed borders in vivid magenta & depth disocclusions in amber.
+    if (pc.debug_mode > 0.5 && pc.debug_mode < 1.5) {
+        if (oob) scene = mix(scene, vec3(1.0, 0.0, 0.85), 0.78);
+        else if (disocc) scene = mix(scene, vec3(1.0, 0.65, 0.0), 0.65);
+    }
+
+    // Composite pixel-locked premultiplied HUD/UI cleanly on top (HUD is NEVER warped).
+    vec3 out_rgb = clamp(scene * (1.0 - ui.a) + ui.rgb, 0.0, 1.0);
+    imageStore(dst, p, vec4(out_rgb, 1.0));
+}

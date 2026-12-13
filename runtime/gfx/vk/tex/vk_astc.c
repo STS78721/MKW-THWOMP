@@ -598,8 +598,10 @@ static int astc_record(VkCommandBuffer cb, VkBuffer src, const VkAstcRegion *rg,
         ew[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = (uint32_t)i,
                                        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                        .pBufferInfo = &ebi[i]};
-    VkBufferImageCopy *copies = calloc((size_t)n, sizeof *copies);
-    VkBufferCopy *bcp = calloc((size_t)n, sizeof *bcp);
+    VkBufferImageCopy copies_stk[128];
+    VkBufferCopy bcp_stk[128];
+    VkBufferImageCopy *copies = n <= 128 ? copies_stk : calloc((size_t)n, sizeof *copies);
+    VkBufferCopy *bcp = n <= 128 ? bcp_stk : calloc((size_t)n, sizeof *bcp);
     if (!copies || !bcp) rt_fatal("vk: out of memory (ASTC regions)");
     VkDeviceSize rb_off = 0;
     int chunks = 0;
@@ -695,7 +697,8 @@ static int astc_record(VkCommandBuffer cb, VkBuffer src, const VkAstcRegion *rg,
         vk_astc_time_summary();
     }
     n_dispatch += (uint64_t)n;
-    free(copies), free(bcp);
+    if (copies != copies_stk) free(copies);
+    if (bcp != bcp_stk) free(bcp);
     if (!fixed) vk_defer_buffer_in(svma(), sb, sa);
     return 1;
 }

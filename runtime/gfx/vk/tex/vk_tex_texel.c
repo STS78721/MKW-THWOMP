@@ -290,7 +290,160 @@ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, co
 // A mirrored texture the GPU rendered into holds its texels in its image only; its storage keeps what the CPU last put
 // there. The game may still read that storage with the CPU: TotK moves its generated grass maps between pools with
 // memcpy once the GPU is done, and the copy then carried zeros. Such a read writes the image back first.
-static void write_back(Tex *e) {
+//
+// For wb_at_fence textures (small mirrored targets <= WB_SMALL and pitch-linear targets such as MKW's RGBA16F bone
+// animation tables and water height maps), vk_texture_record_small_readbacks() piggybacks vkCmdCopyImageToBuffer onto
+// the end of the rendering submission itself into a reusable host-cached staging buffer (e->rb_buf). When the CPU
+// later calls nvnSyncWait(fence) -> vk_texture_write_back_small(fence), the copy has already completed with the fence,
+// so write_back_from_rb() copies directly from e->rb_map into guest storage (~0.02 ms) with ZERO extra vkQueueSubmit
+// or vkWaitForFences stalls (previously 14-38 ms every 59 frames in Free Roam).
+static int wb_rb_eligible(const Tex *e, VkImageAspectFlags *aspect) {
+    if (!e->pub.image || e->f.astc_bw || e->f.expand_rgb) return 0;
+    return read_aspect(e, aspect);
+}
+
+static size_t wb_subresource_extent(const Tex *e, uint32_t lv, const Region *g, const NVNcopyRegion *r,
+                                    uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = (uint32_t)r->width, h = (uint32_t)r->height;
+    if (g->bw > 1 || g->bh > 1) {
+        uint32_t lw = e->pub.width >> lv, lh = e->pub.height >> lv;
+        uint32_t rw = (uint32_t)(g->wb / (size_t)g->bpb) * (uint32_t)g->bw, rh = (uint32_t)g->hb * (uint32_t)g->bh;
+        lw = lw ? lw : 1, lh = lh ? lh : 1;
+        w = rw < lw ? rw : lw;
+        h = rh < lh ? rh : lh;
+    }
+    *out_w = w, *out_h = h;
+    return g->wb * g->hb * (size_t)g->nz;
+}
+
+static int owned_has(const Tex *target) {
+    for (int i = 0; i < nowned; i++)
+        if (owned[i] == target) return 1;
+    return 0;
+}
+
+void vk_texture_record_small_readbacks(VkCommandBuffer cb, uint64_t fence) {
+    if (!cb || !fence || !__atomic_load_n(&nowned, __ATOMIC_ACQUIRE)) return;
+    lock();
+    int n = 0;
+    for (int i = 0; i < nowned; i++) {
+        Tex *e = owned[i];
+        if (e->gpu_dirty && e->gpu_fence == fence && wb_at_fence(&e->t.d, e->t.L.size)) n++;
+    }
+    if (!n) { unlock(); return; }
+    Tex *stk[32];
+    Tex **cand = n <= 32 ? stk : malloc(sizeof *cand * (size_t)n);
+    if (!cand) { unlock(); return; }
+    n = 0;
+    for (int i = 0; i < nowned; i++) {
+        Tex *e = owned[i];
+        if (e->gpu_dirty && e->gpu_fence == fence && wb_at_fence(&e->t.d, e->t.L.size)) cand[n++] = e;
+    }
+    uint64_t done = vk_sync_fence_done();
+    int any = 0;
+    for (int i = 0; i < n; i++) {
+        Tex *e = cand[i];
+        if (!owned_has(e) || !e->gpu_dirty || e->gpu_fence != fence) continue;
+        VkImageAspectFlags aspect;
+        if (!wb_rb_eligible(e, &aspect)) continue;
+        const nvn_texdesc *d = &e->t.d;
+        int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
+        uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
+        uint32_t max_rg = levels * layers;
+        if (!max_rg) continue;
+        VkBufferImageCopy rg_stk[16];
+        VkBufferImageCopy *rg = max_rg <= 16 ? rg_stk : malloc(sizeof *rg * (size_t)max_rg);
+        if (!rg) continue;
+        uint32_t nrg = 0;
+        VkDeviceSize total = 0;
+        for (uint32_t lv = 0; lv < levels; lv++)
+            for (uint32_t ly = 0; ly < layers; ly++) {
+                uint32_t nl = lv + e->pub.drop;
+                view_t v = {.set_levels = 1, .set_layers = 1, .base_level = (uint8_t)nl, .min_layer = (uint16_t)ly};
+                NVNcopyRegion r = {.width = (int)mip(d->width, nl),
+                                   .height = d->target == 0 || d->target == 3 ? 1 : (int)mip(d->height, nl),
+                                   .depth = is3d ? (int)mip(d->depth, nl) : 1};
+                Region g;
+                if (!region_of(&e->t, &v, &r, 0, 0, &g)) continue;
+                uint32_t w, h;
+                size_t bytes = wb_subresource_extent(e, lv, &g, &r, &w, &h);
+                if (!bytes) continue;
+                rg[nrg++] = (VkBufferImageCopy){
+                    .bufferOffset = total,
+                    .imageSubresource = {aspect, lv, is3d ? 0u : ly, 1u},
+                    .imageOffset = {0, 0, 0},
+                    .imageExtent = {w, h, (uint32_t)g.nz},
+                };
+                total += ((VkDeviceSize)bytes + 15ull) & ~15ull;
+            }
+        if (!nrg || !total) {
+            if (rg != rg_stk) free(rg);
+            continue;
+        }
+        // Reuse e->rb_buf if large enough and its previous fence has already completed on the GPU.
+        if (!(e->rb_buf && e->rb_size >= (size_t)total && e->rb_fence <= done)) {
+            VkBuffer nb = VK_NULL_HANDLE;
+            VmaAllocation na = NULL;
+            uint8_t *nm = vk_staging(total, &nb, &na);
+            if (!owned_has(e) || !e->gpu_dirty || e->gpu_fence != fence) {
+                vmaDestroyBuffer(vk_ctx()->vma, nb, na);
+                if (rg != rg_stk) free(rg);
+                continue;
+            }
+            if (e->rb_buf) {
+                uint64_t rprev = vk_mem_defer_fence(0);
+                vk_mem_defer_fence(rprev > e->rb_fence ? rprev : e->rb_fence);
+                vk_defer_buffer(e->rb_buf, e->rb_alloc);
+                vk_mem_defer_fence(rprev);
+            }
+            e->rb_buf = nb, e->rb_alloc = na, e->rb_map = nm, e->rb_size = (size_t)total;
+        }
+        if (!any) {
+            barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            any = 1;
+        }
+        vkCmdCopyImageToBuffer(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, e->rb_buf, nrg, rg);
+        e->rb_fence = fence;
+        if (vk_guard_on()) vk_guard_note(&e->use);
+        if (rg != rg_stk) free(rg);
+    }
+    if (any)
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_HOST_READ_BIT);
+    if (cand != stk) free(cand);
+    unlock();
+}
+
+static void write_back_from_rb(Tex *e) {
+    vmaInvalidateAllocation(vk_ctx()->vma, e->rb_alloc, 0, VK_WHOLE_SIZE);
+    const nvn_texdesc *d = &e->t.d;
+    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
+    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
+    VkDeviceSize off = 0;
+    for (uint32_t lv = 0; lv < levels; lv++)
+        for (uint32_t ly = 0; ly < layers; ly++) {
+            uint32_t nl = lv + e->pub.drop;
+            view_t v = {.set_levels = 1, .set_layers = 1, .base_level = (uint8_t)nl, .min_layer = (uint16_t)ly};
+            NVNcopyRegion r = {.width = (int)mip(d->width, nl),
+                               .height = d->target == 0 || d->target == 3 ? 1 : (int)mip(d->height, nl),
+                               .depth = is3d ? (int)mip(d->depth, nl) : 1};
+            Region g;
+            if (!region_of(&e->t, &v, &r, 0, 0, &g)) continue;
+            uint32_t w, h;
+            size_t bytes = wb_subresource_extent(e, lv, &g, &r, &w, &h);
+            if (!bytes) continue;
+            storage_texels(&e->t, &g, &r, e->rb_map + off, 1);
+            off += ((VkDeviceSize)bytes + 15ull) & ~15ull;
+        }
+    e->gpu_dirty = 0;
+}
+
+static int write_back(Tex *e) {
+    if (e->rb_buf && e->rb_fence && e->rb_fence == e->gpu_fence && e->wr_fence <= e->rb_fence &&
+        e->rb_fence <= vk_sync_fence_done()) {
+        write_back_from_rb(e);
+        return 1;   // zero-round-trip piggybacked async readback hit
+    }
     const nvn_texdesc *d = &e->t.d;
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
     uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
@@ -309,6 +462,7 @@ static void write_back(Tex *e) {
             free(buf);
         }
     e->gpu_dirty = 0;
+    return 0;
 }
 
 // Mirrored textures overlapping [addr, addr+size) that the GPU wrote since their last write-back.
@@ -435,7 +589,25 @@ void vk_texture_write_back_small(uint64_t fence) {
             Tex *x = hit[j];
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
-    for (int i = 0; i < k; i++) write_back(hit[i]);
+    uint64_t t0 = k ? plat_now_ns() : 0;
+    uint64_t n_async = 0, n_sync = 0;
+    for (int i = 0; i < k; i++) {
+        if (write_back(hit[i])) n_async++;
+        else n_sync++;
+    }
+    if (k) {
+        uint64_t dt = plat_now_ns() - t0;
+        static uint64_t wb_calls, wb_async, wb_sync, wb_ns, wb_max_ns;
+        wb_calls++;
+        wb_async += n_async;
+        wb_sync += n_sync;
+        wb_ns += dt;
+        if (dt > wb_max_ns) wb_max_ns = dt;
+        if (wb_calls == 1 || wb_calls == 10 || wb_calls == 60 || wb_calls % 600 == 0 || (n_sync && wb_sync <= 8))
+            rt_log("vk: wb_small: calls=%llu async=%llu sync=%llu avg=%.3f ms max=%.3f ms",
+                   (unsigned long long)wb_calls, (unsigned long long)wb_async, (unsigned long long)wb_sync,
+                   (double)wb_ns / (double)wb_calls / 1e6, (double)wb_max_ns / 1e6);
+    }
     for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     static volatile int32_t n_pitch;

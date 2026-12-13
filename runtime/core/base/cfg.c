@@ -33,29 +33,29 @@ static int save_ok = 1;                         // the last cfg_save_to wrote (o
 // Every name the runtime reads (and the patch sets in generated/), without the prefix. A file key outside this list is
 // logged as unknown. A new variable goes here too, or its ini key logs a harmless "unknown key" line.
 static const char *const known[] = {
-    "AB", "ANISO", "APP_POOL", "ASPECT", "ASSUME_FOCUS", "ASTC", "ASTC_BC1", "ASTC_BC7", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS",
+    "AB", "ANISO", "APP_POOL", "ASPECT", "ASSUME_FOCUS", "ASTC", "ASTC_BC1", "ASTC_BC7", "ASTC_PROBE_LEVEL", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS",
     "BACKGROUND_MUTE", "BACKGROUND_WINDOW", "BIND_A", "BIND_B", "BIND_DOWN", "BIND_L", "BIND_LCLICK", "BIND_LEFT", "BIND_LSTICK_DOWN", "BIND_LSTICK_LEFT",
     "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
     "BIND_ZL", "BIND_ZR", "BUTTON_ICONS", "CORE_DIAG", "CRIT", "CRIT_OUT", "CTL", "DESC_TEMPLATE", "DETAIL_DISTANCE", "DEVICE_PROFILE", "DUMP", "DUMP_BUF", "DUMP_DIR", "DUMP_DRAWS", "DUMP_DRAWS_RECT", "DUMP_LOG",
     "EXEFS", "FEEDBACK", "FG_BIAS", "FG_DUMP", "FG_DUMP_DIR", "FG_LAMBDA", "FG_PROBE", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
-    "FLIGHT_THUMBS", "FIRST_STORE", "FPS", "FRAMEGEN", "FRAMEGEN_TYPE", "DLSSG", "DLSSG_PRESET", "FREEZE_IDLE", "GLYPH_DUMP", "FREE_CORES", "FULLSCREEN", "GAME_DIR", "GPL", "GPL_DRAW_BUILD", "GPU",
+    "FLIGHT_THUMBS", "FIRST_STORE", "FPS", "FRAMEGEN", "FRAMEGEN_TYPE", "FRAMEWARP", "FRAMEWARP_DEBUG", "FRAMEWARP_MODE", "FRAMEWARP_STRENGTH", "DLSSG", "DLSSG_PRESET", "FREEZE_IDLE", "GLYPH_DUMP", "FREE_CORES", "FULLSCREEN", "GAME_DIR", "GPL", "GPL_DRAW_BUILD", "GPU",
     "GPU_CRUMBS", "GPU_CRUMBS_DRAW", "HDR", "HDR_FAKE", "GPU_INDEX", "GPU_MEM_LIMIT", "GPU_NAME", "IMPORT_FAIL", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LAN", "LAN_IP", "LANG",
     "LOCALE", "MEMORY", "MERGE_SIMD", "MESH_COMPUTE", "MENU_LANG", "MENU_TEST", "MENU_THEME", "REFLEX", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_GAMMA", "COLOR_PRESET", "COLOR_SATURATION",
     "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MIRROR_MERGE", "MIRROR_MERGE_ALL", "MIRROR_MERGE_CENSUS", "MIRROR_MERGE_TIME", "MODS", "MODS_ACK", "MODS_PLAYED", "MOTION",
     "KEYBOARD", "MOUSE_SENS", "PLAYER",   // PLAYER: the launcher's choice (core/base/players.h), no row: Reset all leaves it
     "SHOW_LAUNCHER",   // start screen on a plain start (core/boot/main.c); Menu tab On/Off, default On
-    "NO_LOGFILE", "ONE_PER_CORE", "OPERATION_MODE", "PAD_BACKEND", "PAD_LAYOUT", "PERF_OVERLAY", "PERF_SLOW_MS", "PICTURE_FIT", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_STALL", "PIPE_SYNC", "PIPE_TRACE", "POOL_SPILL", "PIPE_WAIT", "PIPE_WORKERS",
+    "NO_LOGFILE", "NV_IABS_FIX", "ONE_PER_CORE", "OPERATION_MODE", "PAD_BACKEND", "PAD_LAYOUT", "PERF_OVERLAY", "PERF_SLOW_MS", "PICTURE_FIT", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_STALL", "PIPE_SYNC", "PIPE_TRACE", "POOL_FINI_DRAIN", "POOL_SPILL", "PIPE_WAIT", "PIPE_WORKERS",
     "PROBE", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
     "PROFILE_MAIN", "PROFILE_RENDER", "PUSH_CONST", "PUSH_SKIP", "PUSH_STAGE", "QUEUE_WAITS", "RDOC", "RDOC_DIR", "RDOC_DLL", "REC_SET_WRITE", "REEXEC",
-    "BIND_XF", "REG_LATE", "REG_QUEUED", "REPLAY_ASYNC", "REPLAY_PAR_WSHARE", "USNAP_CMP",
+    "BIND_XF", "REFLEX_MFG_SLEEP", "REG_LATE", "REG_QUEUED", "REPLAY_ASYNC", "REPLAY_PAR_AUTO_DRAWS", "REPLAY_PAR_WSHARE", "USNAP_CMP",
     "REPLAY_CHECK", "RESOLUTION", "RESOLVE_CHECK", "ROMFS", "RTSTATS", "ROMFS_MODS", "ROMFS_PATCHES",
     "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS",
     "SHADER_MEMO", "SHADOW_AUTO_RUNS", "SHADOW_DRAWS", "SHADOW_SIZE", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPARSE_IMAGES", "SPARSE_MIB", "SPARSE_NO_BUFFER", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SPLIT_US", "STICK_DEADZONE", "SWITCH2", "SWKBD_ANSWER",
     "SKIP_PROGRAMS", "NV_SKIP22", "SWKBD_TEST", "TEX_ALIAS", "TEX_MAX", "TEX_MEMO", "TEX_OVERWRITTEN", "TEX_QUALITY", "TEX_RELEASED_MIB", "TEX_WB_BYTES", "TIMER_1MS", "TRACE", "TURBO", "TURBO_SPEED", "SKIP_MOVIES", "SEED", "UNLOCK_ALL", "QUICK_RACE", "FREEZE_KEYS", "QUALITY", "TRACE_UBO", "TRACE_UBO_OUT", "UBO_SNAPSHOT", "UPSCALER", "DLSS_MODEL", "DLSS_QUALITY", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
-    "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_TEX_POOL_MIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LOG", "VRAM_MARGIN", "VS_OUTS", "WB_CENSUS", "WB_PAR",
-    "UPDATE_AS", "UPDATE_CHECK", "UPDATE_REPO", "WINDOW_SIZE", "ZSTD_CHECK", "ZSTD_NATIVE",
+    "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_TEX_POOL_MIN", "VK_VALIDATION", "VK14_HOST_COPY", "VOLUME", "VRAM_HEADROOM", "VRAM_LOG", "VRAM_MARGIN", "VS_OUTS", "WB_CENSUS", "WB_PAR",
+    "UPDATE_AS", "UPDATE_CHECK", "UPDATE_REPO", "WINDOW_SIZE", "XKEY", "ZSTD_CHECK", "ZSTD_NATIVE",
 };
 
 // The mkw.ini section a key cfg_set may write goes to when the file lacks it (mkw.ini.example's sections).
@@ -64,6 +64,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"GPU_INDEX", "display"}, {"UPSCALER", "display"}, {"DLSS_MODEL", "display"}, {"DLSS_QUALITY", "display"}, {"HDR", "display"}, {"SHARPNESS", "display"}, {"PICTURE_FIT", "display"},
     {"DEVICE_PROFILE", "display"}, {"RESOLUTION", "display"}, {"ASPECT", "display"}, {"FPS", "display"}, {"FRAMEGEN", "display"}, {"REFLEX", "display"},
     {"FRAMEGEN_TYPE", "display"}, {"DLSSG", "display"}, {"DLSSG_PRESET", "display"},
+    {"FRAMEWARP", "display"}, {"FRAMEWARP_MODE", "display"}, {"FRAMEWARP_STRENGTH", "display"}, {"FRAMEWARP_DEBUG", "display"},
     {"QUALITY", "graphics"}, {"ANISO", "graphics"}, {"TEX_QUALITY", "graphics"}, {"DETAIL_DISTANCE", "graphics"}, {"SHADOW_SIZE", "graphics"},
     {"MENU_LANG", "language"}, {"MENU_THEME", "language"}, {"COLOR_PRESET", "display"}, {"COLOR_BRIGHTNESS", "display"},
     {"COLOR_CONTRAST", "display"}, {"COLOR_SATURATION", "display"}, {"COLOR_GAMMA", "display"}, {"LANG", "language"}, {"OPERATION_MODE", "language"}, {"LAN", "language"},
@@ -105,6 +106,8 @@ static const CfgMeta metas[] = {
     // multiplier, with DLSS; vk_dlss.c), whose plugins load at start; the preset goes into the driver profile
     {"FRAMEGEN_TYPE", "thwomp", "thwomp|dlss", RESTART}, {"DLSSG", "off", "off|2|3|4|5|6", LIVE},
     {"DLSSG_PRESET", "default", "default|a|b|c", RESTART},
+    {"FRAMEWARP", "0", "0|1", LIVE}, {"FRAMEWARP_MODE", "auto", "auto|rstick|steer|demo", LIVE},
+    {"FRAMEWARP_STRENGTH", "1.0", "0.1..4.0", LIVE}, {"FRAMEWARP_DEBUG", "0", "0|1|2", LIVE},
     {"UPSCALER", "fsr", "fsr|bilinear|dlss", LIVE},
     {"DLSS_MODEL", "transformer", "transformer|transformer2|cnn", LIVE},   // cnn: legacy Preset F for older GPUs
     {"DLSS_QUALITY", "quality", "dlaa|quality|balanced|performance|ultra", RESTART}, {"SHARPNESS", "80", "0..100", LIVE},

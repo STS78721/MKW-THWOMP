@@ -24,7 +24,162 @@
 // with another magic, version or record size is ignored and rewritten. Bump KEYS_VERSION when VkPipeState or the
 // record changes meaning without changing size.
 #define KEYS_VERSION 5                 // 3: shaders named by input id (gfx_shader.c); 4: prepared shaders by program key; 5: VkPipeState.mesh
+#define XKEYS_VERSION 2                // companion file pipeline-extra-keys.bin (2: persist NVN2 compute cs_table[5])
 KeyFile K = {.io = PLAT_MUTEX_INIT};
+
+typedef struct {
+    char path[PLAT_PATH_MAX * 2];
+    int header_ok;
+    uint64_t *seen;
+    uint32_t seen_cap, seen_n;
+    XKeyRec *pend;
+    uint32_t pend_n, pend_cap;
+    uint8_t *file;
+    size_t file_n;
+    PlatMutex io;
+} XKeyFile;
+static XKeyFile XK = {.io = PLAT_MUTEX_INIT};
+volatile uint32_t xkeys_pend_n;
+
+static uint64_t xrec_hash(const XKeyRec *r) {
+    uint64_t h = pipe_fnv(FNV0, r, sizeof *r);
+    return h ? h : 1;
+}
+
+static int xseen_add(uint64_t h) {
+    if ((XK.seen_n + 1) * 2 > XK.seen_cap) {
+        uint32_t cap = XK.seen_cap ? XK.seen_cap * 2 : 1024;
+        uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return 1;
+        for (uint32_t i = 0; i < XK.seen_cap; i++) {
+            if (!XK.seen[i]) continue;
+            uint32_t j = (uint32_t)XK.seen[i] & (cap - 1);
+            while (t[j]) j = (j + 1) & (cap - 1);
+            t[j] = XK.seen[i];
+        }
+        free(XK.seen);
+        XK.seen = t, XK.seen_cap = cap;
+    }
+    uint32_t j = (uint32_t)h & (XK.seen_cap - 1);
+    while (XK.seen[j]) {
+        if (XK.seen[j] == h) return 0;
+        j = (j + 1) & (XK.seen_cap - 1);
+    }
+    XK.seen[j] = h;
+    XK.seen_n++;
+    return 1;
+}
+
+// Caller holds P.lock.
+static void xkeys_push(const XKeyRec *r) {
+    if (!xseen_add(xrec_hash(r))) return;
+    if (XK.pend_n == XK.pend_cap) {
+        uint32_t cap = XK.pend_cap ? XK.pend_cap * 2 : 64;
+        XKeyRec *t = realloc(XK.pend, cap * sizeof *t);
+        if (!t) return;
+        XK.pend = t, XK.pend_cap = cap;
+    }
+    XK.pend[XK.pend_n++] = *r;
+    __atomic_store_n(&xkeys_pend_n, XK.pend_n, __ATOMIC_RELEASE);
+}
+
+// Caller holds P.lock.
+static void xkeys_note_mesh(const VkPipeState *s) {
+    if (!A.on || !XK.path[0] || !s->vs) return;
+    if (gfx_shader_variant_of(s->vs) || (s->mesh && gfx_shader_variant_of(s->mesh)) ||
+        (s->fs && gfx_shader_variant_of(s->fs)))
+        return;
+    XKeyRec r;
+    memset(&r, 0, sizeof r);
+    r.kind = XKEY_MESH;
+    memcpy(r.s0, gfx_shader_input_id(s->vs), 32);
+    if (s->mesh) memcpy(r.s1, gfx_shader_input_id(s->mesh), 32), r.flags |= XKEY_FLAG_HAS_MESH;
+    if (s->fs) memcpy(r.s2, gfx_shader_input_id(s->fs), 32), r.flags |= XKEY_FLAG_HAS_FS;
+    r.s = *s;
+    r.s.vs = r.s.fs = r.s.mesh = NULL;
+    r.s.prim_restart = 0;
+    xkeys_push(&r);
+}
+
+// Caller holds P.lock.
+static void xkeys_note_compute(const GfxShader *cs, uint32_t first) {
+    if (!A.on || !XK.path[0] || !cs) return;
+    if (gfx_shader_variant_of(cs)) return;
+    // Skip integer-image variants (key != iid); base compute and cs_of_mesh shaders have key == iid.
+    if (memcmp(gfx_shader_key(cs), gfx_shader_input_id(cs), 32) != 0) return;
+    const uint8_t *ct = gfx_shader_cs_table(cs);
+    int cs_of_mesh = gfx_shader_cs_of_mesh(cs);
+    // NVN2 compute shaders require their 5-byte c0 resource table to reflect resource slots identically at boot.
+    if (!cs_of_mesh && !ct) return;
+    XKeyRec r;
+    memset(&r, 0, sizeof r);
+    r.kind = XKEY_COMPUTE;
+    r.flags = (first & 0xffu) | (cs_of_mesh ? XKEY_FLAG_CS_OF_MESH : 0u) | (ct ? XKEY_FLAG_CS_TABLE : 0u);
+    memcpy(r.s0, gfx_shader_input_id(cs), 32);
+    if (ct) memcpy(r.s1, ct, 5);
+    xkeys_push(&r);
+}
+
+static void xkeys_flush(void) {
+    if (!XK.path[0]) return;
+    plat_mutex_lock(&XK.io);
+    plat_mutex_lock(&P.lock);
+    XKeyRec *r = XK.pend;
+    uint32_t n = XK.pend_n;
+    XK.pend = NULL, XK.pend_n = XK.pend_cap = 0;
+    __atomic_store_n(&xkeys_pend_n, 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&P.lock);
+    if (n) {
+        FILE *f = fopen(XK.path, XK.header_ok ? "ab" : "wb");
+        int ok = f != NULL;
+        if (ok && !XK.header_ok) {
+            KeysHeader h = {{'M', 'K', 'W', '_', 'X', 'K', 'E', 'Y'}, XKEYS_VERSION, sizeof(XKeyRec)};
+            ok = fwrite(&h, sizeof h, 1, f) == 1;
+        }
+        if (ok) ok = fwrite(r, sizeof *r, n, f) == n;
+        if (ok) ok = plat_file_sync(f);
+        if (f) ok = !fclose(f) && ok;
+        if (ok) XK.header_ok = 1;
+        else rt_log("vk_pipeline: cannot write %s", XK.path);
+    }
+    free(r);
+    plat_mutex_unlock(&XK.io);
+}
+
+static void xkeys_open(void) {
+    if (!A.on || !P.cache_path[0]) return;
+    snprintf(XK.path, sizeof XK.path, "%s", P.cache_path);
+    char *slash = strrchr(XK.path, '\\'), *fslash = strrchr(XK.path, '/');
+    if (fslash > slash) slash = fslash;
+    snprintf(slash ? slash + 1 : XK.path, sizeof XK.path - (size_t)(slash ? slash + 1 - XK.path : 0),
+             "pipeline-extra-keys.bin");
+    FILE *f = fopen(XK.path, "rb");
+    if (!f) return;
+    KeysHeader h;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len >= (long)sizeof h && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "MKW_XKEY", 8) &&
+        h.version == XKEYS_VERSION && h.rec_size == sizeof(XKeyRec)) {
+        XK.header_ok = 1;
+        size_t n = ((size_t)len - sizeof h) / sizeof(XKeyRec);
+        if (n && (XK.file = malloc(n * sizeof(XKeyRec))) && fread(XK.file, sizeof(XKeyRec), n, f) == n) XK.file_n = n;
+        else free(XK.file), XK.file = NULL;
+        for (size_t i = 0; i < XK.file_n; i++) xseen_add(xrec_hash((const XKeyRec *)XK.file + i));
+        if (len != (long)(sizeof h + n * sizeof(XKeyRec))) XK.header_ok = 0;
+    } else {
+        rt_log("vk_pipeline: %s has another format or version; it is rewritten", XK.path);
+    }
+    fclose(f);
+    if (!XK.header_ok && XK.file_n) {
+        XKeyRec *t = malloc(XK.file_n * sizeof *t);
+        if (t) {
+            memcpy(t, XK.file, XK.file_n * sizeof *t);
+            XK.pend = t, XK.pend_n = XK.pend_cap = (uint32_t)XK.file_n;
+            __atomic_store_n(&xkeys_pend_n, XK.pend_n, __ATOMIC_RELEASE);
+        }
+    }
+}
 
 static uint64_t rec_hash(const KeyRec *r) {
     uint64_t h = pipe_fnv(FNV0, r, sizeof *r);
@@ -67,8 +222,13 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
 
 // A pipeline was built for a draw: queue its record for the file. Caller holds P.lock.
 static void keys_note(const VkPipeState *s) {
+    // Mesh pipelines persist in pipeline-extra-keys.bin so pipeline-keys.bin stays backward-compatible.
+    if (mesh_pipe(s)) {
+        xkeys_note_mesh(s);
+        return;
+    }
     // Variants (vk_spec.c) have no prepared file: a record of one could not be loaded at the next boot.
-    if (!A.on || !K.path[0] || mesh_pipe(s) || gfx_shader_variant_of(s->vs) || (s->fs && gfx_shader_variant_of(s->fs))) return;
+    if (!A.on || !K.path[0] || gfx_shader_variant_of(s->vs) || (s->fs && gfx_shader_variant_of(s->fs))) return;
     KeyRec r;
     rec_fill(&r, s);
     if (!seen_add(rec_hash(&r))) return;
@@ -105,6 +265,7 @@ void keys_flush(void) {
     }
     free(r);
     plat_mutex_unlock(&K.io);
+    xkeys_flush();
 }
 
 // Reads the key file into K.file and its record hashes into the set. Caller holds P.lock (ensure_init).
@@ -137,6 +298,7 @@ void keys_open(void) {
         KeyRec *t = malloc(K.file_n * sizeof *t);
         if (t) memcpy(t, K.file, K.file_n * sizeof *t), K.pend = t, K.pend_n = K.pend_cap = (uint32_t)K.file_n;
     }
+    xkeys_open();
 }
 
 static double now_ms(void) { return (double)plat_now_ns() / 1e6; }
@@ -187,7 +349,7 @@ static void pipe_worker(void *arg) {
         }
         // Step 1 for a job a draw waits for: its stage libraries and the fast link. Step 2, the optimised build, goes to
         // the head of the low queue, so a burst of new pipelines gets every fast link before any optimised build.
-        if (P.gpl && (!j->prebuild || j->demanded) && !j->p->info.pipeline && !j->p->fast_tried && j->p->lay) {
+        if (P.gpl && !j->k.meshp && (!j->prebuild || j->demanded) && !j->p->info.pipeline && !j->p->fast_tried && j->p->lay) {
             int final;
             VkPipeline f = gpl_link(&j->s, &j->k, j->p->lay, 1, &final);   // releases P.lock while building
             j->p->fast_tried = 1;
@@ -608,9 +770,35 @@ VkPipeline vk_pipeline_graphics_async_low(const VkPipeState *s, const VkPipeInfo
 
 static int id_cmp(const void *x, const void *y) { return memcmp(x, y, 32); }
 
-// Builds queued prebuild jobs until the low queue is empty, beside the pipe_worker pool (same bookkeeping).
+typedef struct {
+    const GfxShader *cs;
+    uint32_t first;
+} WarmCsJob;
+
+static struct {
+    WarmCsJob *jobs;
+    size_t n;
+    volatile int64_t next;
+    volatile int32_t built, failed;
+} WC;
+
+static VkPipeline compute_create_in(const GfxShader *cs, VkPipelineLayout layout, uint32_t first, VkPipelineCache cache);
+static Layout *compute_layout(const GfxShader *cs, Bindings *B, const char **why);
+static VkPipeline compute_get(const GfxShader *cs, uint32_t first, const VkPipeInfo **info, int record_key);
+
+// Builds queued prebuild jobs until the low queue and compute prebuild array are empty, beside the pipe_worker pool.
 static void warm_builder(void *arg) {
     (void)arg;
+    for (;;) {
+        int64_t ci = plat_inc64(&WC.next) - 1;
+        if (ci < (int64_t)WC.n) {
+            VkPipeline cp = compute_get(WC.jobs[ci].cs, WC.jobs[ci].first, NULL, 0);
+            if (cp) plat_inc32(&WC.built);
+            else plat_inc32(&WC.failed);
+            continue;
+        }
+        break;
+    }
     plat_mutex_lock(&P.lock);
     while (A.low) {
         Job *j = A.low;
@@ -672,16 +860,18 @@ void vk_pipeline_prewarm(void) {
     }
     double t0 = now_ms();
     K.warm = 1;
-    if (!ensure_init() || !K.file_n) {
+    if (!ensure_init() || (!K.file_n && !XK.file_n)) {
         rt_log("vk_pipeline: prewarm: no pipeline keys (%s)", K.path[0] ? K.path : "<none>");
         return;
     }
     char mark[sizeof K.path + 16];
     if (!prewarm_mark(mark, sizeof mark)) return;
     const KeyRec *r = (const KeyRec *)K.file;
-    size_t n = K.file_n, m = 0;
-    uint8_t (*ids)[32] = malloc(2 * n * 32);
-    const GfxShader **sh = calloc(2 * n, sizeof *sh);
+    const XKeyRec *xr = (const XKeyRec *)XK.file;
+    size_t n = K.file_n, xn = XK.file_n, m = 0;
+    size_t max_ids = 2 * n + 3 * xn;
+    uint8_t (*ids)[32] = malloc((max_ids ? max_ids : 1) * 32);
+    const GfxShader **sh = calloc(max_ids ? max_ids : 1, sizeof *sh);
     if (!ids || !sh) {
         free(ids), free(sh);
         plat_file_delete(mark);
@@ -690,6 +880,18 @@ void vk_pipeline_prewarm(void) {
     for (size_t i = 0; i < n; i++) {
         memcpy(ids[m++], r[i].vs, 32);
         if (r[i].has_fs) memcpy(ids[m++], r[i].fs, 32);
+    }
+    for (size_t i = 0; i < xn; i++) {
+        // Only preload graphics/mesh (and cs_of_mesh base) shaders via generic gfx_shader_prewarm; normal compute
+        // shaders MUST be loaded with their saved NVN2 cs_table[5] via gfx_shader_load_compute() so reflect() maps
+        // their c0 resource slots identically to live play!
+        if (xr[i].kind == XKEY_MESH) {
+            memcpy(ids[m++], xr[i].s0, 32);
+            if (xr[i].flags & XKEY_FLAG_HAS_MESH) memcpy(ids[m++], xr[i].s1, 32);
+            if (xr[i].flags & XKEY_FLAG_HAS_FS) memcpy(ids[m++], xr[i].s2, 32);
+        } else if (xr[i].kind == XKEY_COMPUTE && (xr[i].flags & XKEY_FLAG_CS_OF_MESH)) {
+            memcpy(ids[m++], xr[i].s0, 32);
+        }
     }
     qsort(ids, m, 32, id_cmp);
     size_t u = 0;
@@ -713,7 +915,23 @@ void vk_pipeline_prewarm(void) {
         rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each; %llu pairs read %.2f each",
                VO.n, VO.n ? (double)uni / VO.n : 0.0, (unsigned long long)pairs, pairs ? (double)pair / pairs : 0.0);
     }
-    uint32_t queued = 0, dropped = 0, known = 0;
+    WC.jobs = xn ? malloc(xn * sizeof *WC.jobs) : NULL;
+    WC.n = 0, WC.next = 0, WC.built = 0, WC.failed = 0;
+    uint32_t queued = 0, dropped = 0, known = 0, mesh_queued = 0;
+    // Load compute shaders (with their saved NVN2 cs_table[5]) before taking P.lock.
+    for (size_t i = 0; i < xn && WC.jobs; i++) {
+        if (xr[i].kind != XKEY_COMPUTE) continue;
+        const GfxShader *cs = NULL;
+        if (xr[i].flags & XKEY_FLAG_CS_OF_MESH) {
+            const uint8_t (*v0)[32] = bsearch(xr[i].s0, ids, u, 32, id_cmp);
+            const GfxShader *base = v0 ? sh[v0 - ids] : NULL;
+            cs = base ? gfx_shader_cs_variant(base) : NULL;
+        } else if (xr[i].flags & XKEY_FLAG_CS_TABLE) {
+            cs = gfx_shader_load_compute(xr[i].s0, xr[i].s1);
+        }
+        if (!cs) dropped++;
+        else WC.jobs[WC.n++] = (WarmCsJob){.cs = cs, .first = xr[i].flags & 0xffu};
+    }
     plat_mutex_lock(&P.lock);
     K.t0 = t1;
     K.loading = 1;
@@ -741,15 +959,42 @@ void vk_pipeline_prewarm(void) {
         if (pipe_find(&k, sizeof k, h)) known++;
         else pipe_miss(&s, &k, h, 2, &q), queued += (uint32_t)q;
     }
+    int native_mesh = vk_ctx()->has_mesh && !vk_mesh_cs_on();
+    for (size_t i = 0; i < xn; i++) {
+        if (xr[i].kind == XKEY_MESH) {
+            if (!native_mesh) continue;
+            const uint8_t (*v0)[32] = bsearch(xr[i].s0, ids, u, 32, id_cmp);
+            const uint8_t (*v1)[32] = (xr[i].flags & XKEY_FLAG_HAS_MESH) ? bsearch(xr[i].s1, ids, u, 32, id_cmp) : NULL;
+            const uint8_t (*v2)[32] = (xr[i].flags & XKEY_FLAG_HAS_FS) ? bsearch(xr[i].s2, ids, u, 32, id_cmp) : NULL;
+            const GfxShader *vs = v0 ? sh[v0 - ids] : NULL;
+            const GfxShader *msh = v1 ? sh[v1 - ids] : NULL;
+            const GfxShader *fs = v2 ? sh[v2 - ids] : NULL;
+            if (!vs || ((xr[i].flags & XKEY_FLAG_HAS_MESH) && !msh) || ((xr[i].flags & XKEY_FLAG_HAS_FS) && !fs)) {
+                dropped++;
+                continue;
+            }
+            VkPipeState s = xr[i].s;
+            GfxShaderAnswers af = {0};
+            vk_pipeline_answers(&s, GFX_STAGE_FS, &af);
+            s.vs = vs, s.mesh = msh, s.fs = fs ? gfx_shader_int_variant(fs, &af) : NULL;
+            GKey k;
+            gkey_fill(&s, &k);
+            uint64_t h = key_hash(&k, sizeof k);
+            int q = 0;
+            if (pipe_find(&k, sizeof k, h)) known++;
+            else pipe_miss(&s, &k, h, 2, &q), queued += (uint32_t)q, mesh_queued += (uint32_t)q;
+        }
+    }
     K.loading = 0;
     plat_mutex_unlock(&P.lock);
     free(ids), free(sh);
 
     PlatThread *t[64];
     int nt = 0;
-    for (int i = 0; i < cpus && i < 64 && queued; i++)
+    size_t total_jobs = (size_t)queued + WC.n;
+    for (int i = 0; i < cpus && i < 64 && total_jobs; i++)
         if ((t[nt] = plat_thread_new(warm_builder, NULL, "pipe prewarm"))) nt++;
-    if (!nt) warm_builder(NULL);
+    if (!nt && total_jobs) warm_builder(NULL);
     // The boot waits while pipelines keep finishing; PREWARM_STALL_MS without one and the game starts, the rest built
     // on in the background (issue #36: AMD's Windows drivers 25.2.1 and 26.10.1 took 264-442 s for one pipeline of
     // 11-19, and the window opened that much later).
@@ -758,9 +1003,9 @@ void vk_pipeline_prewarm(void) {
     int i = 0, stalled = 0;
     for (; i < nt && !stalled; i++) {
         while (!plat_thread_join_ns(t[i], 2000000000u)) {
-            uint32_t done = K.built + K.failed;
+            uint32_t done = K.built + K.failed + (uint32_t)(WC.built + WC.failed);
             if (done != last) last = done, last_t = now_ms();
-            rt_log("vk_pipeline: prewarm: %u of %u pipelines, %.0f ms", done, queued, now_ms() - t1);
+            rt_log("vk_pipeline: prewarm: %u of %zu pipelines, %.0f ms", done, total_jobs, now_ms() - t1);
             if ((stalled = now_ms() - last_t >= PREWARM_STALL_MS)) break;
         }
     }
@@ -770,7 +1015,7 @@ void vk_pipeline_prewarm(void) {
     // then the jobs a pool worker took, under the same rule: the joins only watch the prewarm's own threads, and a pool
     // worker's build the driver never returned held the boot for good
     while (K.left && !stalled) {
-        uint32_t done = K.built + K.failed;
+        uint32_t done = K.built + K.failed + (uint32_t)(WC.built + WC.failed);
         if (done != last) last = done, last_t = now_ms();
         if ((stalled = now_ms() - last_t >= PREWARM_STALL_MS)) break;
         plat_cond_wait_ms(&done_cv, &P.lock, 2000);
@@ -778,11 +1023,15 @@ void vk_pipeline_prewarm(void) {
     if (stalled)
         rt_log("vk_pipeline: prewarm: no pipeline finished in %u ms; the game starts, %u pipelines still building in the "
                "background", PREWARM_STALL_MS, K.left);
-    rt_log("vk_pipeline: prewarm: %zu records in %s: %u pipelines built, %u failed, %u already built, %u dropped "
-           "(shader not loaded); shaders %.0f ms, pipelines %.0f ms on %d threads, total %.0f ms",
-           n, K.path, K.built, K.failed, known, dropped, t1 - t0, now_ms() - t1, nt, now_ms() - t0);
+    rt_log("vk_pipeline: prewarm: %zu graphics + %zu extra (%u mesh, %zu compute) records: %u gfx + %d cs built, "
+           "%u failed, %u already built, %u dropped; shaders %.0f ms, pipelines %.0f ms on %d threads, total %.0f ms",
+           n, xn, mesh_queued, WC.n, K.built, (int)WC.built, K.failed + (uint32_t)WC.failed, known, dropped,
+           t1 - t0, now_ms() - t1, nt, now_ms() - t0);
     free(K.file);
     K.file = NULL;
+    free(XK.file);
+    XK.file = NULL;
+    if (!stalled) free(WC.jobs), WC.jobs = NULL, WC.n = 0;
     plat_mutex_unlock(&P.lock);
     plat_file_delete(mark);   // the boot got through: a stall above left the rest to the background, not a crash
 }
@@ -791,19 +1040,21 @@ void vk_pipeline_prewarm(void) {
 // are not built. Caller holds no lock.
 void prebuild_start(void) {
     plat_mutex_lock(&P.lock);
-    if (K.file && !K.warm) {
-        rt_log("vk_pipeline: prebuild off%s; %zu records not built",
-               !cfg_bool("MKW_PIPE_PREBUILD") ? " (MKW_PIPE_PREBUILD=0)" : " (no boot prewarm)", K.file_n);
+    if ((K.file || XK.file) && !K.warm) {
+        rt_log("vk_pipeline: prebuild off%s; %zu+%zu records not built",
+               !cfg_bool("MKW_PIPE_PREBUILD") ? " (MKW_PIPE_PREBUILD=0)" : " (no boot prewarm)", K.file_n, XK.file_n);
         free(K.file);
         K.file = NULL;
+        free(XK.file);
+        XK.file = NULL;
     }
     plat_mutex_unlock(&P.lock);
 }
 
-// A compute pipeline for cs in layout l, with FIRST_STORE (sm86 glsl/first_store.py) set to first when not 0;
-// VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
+// A compute pipeline for cs in layout, with FIRST_STORE (sm86 glsl/first_store.py) set to first when not 0;
+// VK_NULL_HANDLE on failure. No lock needed (cache is driver-synchronised).
 #define FIRST_STORE_ID 0x7ff0u
-static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t first) {
+static VkPipeline compute_create_in(const GfxShader *cs, VkPipelineLayout layout, uint32_t first, VkPipelineCache cache) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
     PipeMod m = make_stage_mod(code, words);
@@ -812,7 +1063,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"},
-                                      .layout = l->layout};
+                                      .layout = layout};
     VkSpecializationMapEntry fse = {FIRST_STORE_ID, 0, sizeof first};
     VkSpecializationInfo fsi = {1, &fse, sizeof first, &first};
     if (first) ci.stage.pSpecializationInfo = &fsi;
@@ -827,7 +1078,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
     if (vk_ctx()->has_exec_stats) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(P.device, cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     else if (vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});
     if (pipe && vk_ctx()->set_name) {   // validation messages name the program (build/spirv/<key>.glsl)
         const uint8_t *k = gfx_shader_key(cs);
@@ -849,39 +1100,276 @@ static Layout *compute_layout(const GfxShader *cs, Bindings *B, const char **why
     return l;
 }
 
-VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const VkPipeInfo **info) {
+// Lock-free during vkCreateComputePipelines so background graphics workers and waiting draws never stall on P.lock.
+static VkPipeline compute_get(const GfxShader *cs, uint32_t first, const VkPipeInfo **info, int record_key) {
     if (info) *info = NULL;
     if (!cs || !ensure_init()) return VK_NULL_HANDLE;
     struct { const GfxShader *cs; uint32_t compute; } k = {cs, 1 + first};
     uint64_t h = key_hash(&k, sizeof k);
     plat_mutex_lock(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
+    while (p && p->building) plat_cond_wait(&done_cv, &P.lock);
     if (p) {
         P.stats.hits++;
-    } else {
-        const char *why = NULL;
-        Bindings B = {0};
-        Layout *l = compute_layout(cs, &B, &why);
-        VkPipeline pipe = VK_NULL_HANDLE;
-        if (!why) {
-            uint64_t p0 = perf_begin();
-            pipe = compute_create(cs, l, first);
-            perf_end(PERF_PIPE, p0);
-            if (!pipe) why = "pipeline creation failed";
-        }
-        if (why) {
-            P.stats.failures++;
-            rt_log("vk_pipeline: compute pipeline not built: %s", why);
-        } else {
-            P.stats.compute++;
-        }
-        p = pipe_add(&k, sizeof k, h, pipe, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
+        VkPipeline pipe = p->info.pipeline;
+        const VkPipeInfo *pi = &p->info;
+        plat_mutex_unlock(&P.lock);
+        if (info) *info = pi;
+        return pipe;
     }
+    const char *why = NULL;
+    Bindings B = {0};
+    Layout *l = compute_layout(cs, &B, &why);
+    p = pipe_add(&k, sizeof k, h, VK_NULL_HANDLE, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
+    if (!p) {
+        plat_mutex_unlock(&P.lock);
+        return VK_NULL_HANDLE;
+    }
+    if (why) {
+        P.stats.failures++;
+        rt_log("vk_pipeline: compute pipeline not built: %s", why);
+        const VkPipeInfo *pi = &p->info;
+        plat_mutex_unlock(&P.lock);
+        if (info) *info = pi;
+        return VK_NULL_HANDLE;
+    }
+    p->building = 1;
+    VkPipelineLayout lay = l->layout;
     plat_mutex_unlock(&P.lock);
-    if (!p) return VK_NULL_HANDLE;
-    if (info) *info = &p->info;
-    return p->info.pipeline;
+
+    uint64_t p0 = perf_begin();
+    VkPipeline pipe = compute_create_in(cs, lay, first, P.cache);
+    perf_end(PERF_PIPE, p0);
+
+    plat_mutex_lock(&P.lock);
+    p->info.pipeline = pipe;
+    p->building = 0;
+    if (!pipe) {
+        P.stats.failures++;
+        rt_log("vk_pipeline: compute pipeline not built: pipeline creation failed");
+    } else {
+        P.stats.compute++;
+        if (record_key) xkeys_note_compute(cs, first);
+    }
+    plat_cond_broadcast(&done_cv);
+    const VkPipeInfo *pi = &p->info;
+    plat_mutex_unlock(&P.lock);
+    if (info) *info = pi;
+    return pipe;
+}
+
+VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const VkPipeInfo **info) {
+    return compute_get(cs, first, info, 1);
 }
 
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) { return vk_pipeline_compute_first(cs, 0, info); }
+
+// ---- Offline driver-cache prewarm (--warm-shaders)
+// Compiles GPL stage libraries (VS pre-rasterization, FS fragment) and compute pipelines for every prepared shader in
+// spirv/ into a temporary VkPipelineCache (destroyed on exit so pipeline-cache.bin stays lean while the GPU driver's
+// disk shader cache retains every compiled stage ISA).
+typedef struct {
+    uint8_t (*keys)[32];
+    size_t n, cap;
+    VkPipelineCache cache;
+    volatile int64_t next;
+    volatile int32_t vs_ok, fs_ok, cs_ok, failed, skipped;
+} WarmSpirv;
+
+static int hex_nibble(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+}
+
+static int warm_list_cb(const char *name, void *ctx) {
+    WarmSpirv *W = ctx;
+    if (strlen(name) != 64 + 9 || strcmp(name + 64, ".res.json") != 0) return 1;
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        int hi = hex_nibble(name[i * 2]), lo = hex_nibble(name[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 1;
+        key[i] = (uint8_t)(hi << 4 | lo);
+    }
+    if (W->n == W->cap) {
+        size_t cap = W->cap ? W->cap * 2 : 16384;
+        uint8_t (*t)[32] = realloc(W->keys, cap * 32);
+        if (!t) return 0;
+        W->keys = t, W->cap = cap;
+    }
+    memcpy(W->keys[W->n++], key, 32);
+    return 1;
+}
+
+static int64_t warm_sort_bindings(Bindings *B) {
+    for (uint32_t i = 1; i < B->n; i++)
+        for (uint32_t j = i; j > 0 && B->b[j - 1].binding > B->b[j].binding; j--) {
+            VkDescriptorSetLayoutBinding t = B->b[j]; B->b[j] = B->b[j - 1]; B->b[j - 1] = t;
+            VkPipeBinding u = B->pb[j]; B->pb[j] = B->pb[j - 1]; B->pb[j - 1] = u;
+        }
+    int64_t total = 0;
+    for (uint32_t i = 0; i < B->n; i++) {
+        if (i && B->b[i].binding == B->b[i - 1].binding) return -1;
+        total += B->b[i].descriptorCount;
+    }
+    return total;
+}
+
+static void warm_spirv_worker(void *arg) {
+    WarmSpirv *W = arg;
+    for (int64_t i; (i = plat_inc64(&W->next) - 1) < (int64_t)W->n;) {
+        GfxShader *s = gfx_shader_load_ephemeral(W->keys[i]);
+        if (!s) {
+            plat_inc32(&W->skipped);
+            continue;
+        }
+        int stage = gfx_shader_stage(s), mk = gfx_shader_mesh_kind(s);
+        if ((stage == GFX_STAGE_VS && mk == GFX_MESH_NONE) || stage == GFX_STAGE_FS) {
+            if (!P.gpl || !P.indep) {
+                plat_inc32(&W->skipped);
+                gfx_shader_free_ephemeral(s);
+                continue;
+            }
+            Bindings B = {0};
+            if (!add_stage(&B, s, 0)) {
+                plat_inc32(&W->failed);
+                gfx_shader_free_ephemeral(s);
+                continue;
+            }
+            int64_t total = warm_sort_bindings(&B);
+            if (total < 0) {
+                plat_inc32(&W->failed);
+                gfx_shader_free_ephemeral(s);
+                continue;
+            }
+            int is_fs = stage == GFX_STAGE_FS;
+            int push = !P.draw_cache && P.push_stage == (is_fs ? GFX_STAGE_FS : GFX_STAGE_VS) && total <= (int64_t)P.max_push;
+            VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                   .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
+                                                   .bindingCount = B.n, .pBindings = B.b};
+            VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+            VkPipelineLayout lay = VK_NULL_HANDLE;
+            if (vkCreateDescriptorSetLayout(P.device, &dci, NULL, &dsl) == VK_SUCCESS) {
+                VkDescriptorSetLayout sets[2] = {is_fs ? VK_NULL_HANDLE : dsl, is_fs ? dsl : VK_NULL_HANDLE};
+                VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                                  .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
+                                                  .setLayoutCount = 2, .pSetLayouts = sets};
+                if (vkCreatePipelineLayout(P.device, &lci, NULL, &lay) == VK_SUCCESS) {
+                    VkPipeState st = {0};
+                    GKey gk = {0};
+                    gk.samples = 1;
+                    gk.clamp = !P.dyn_clamp && P.f_depth_clamp ? 1 : 0;
+                    VkPipeline pipe = VK_NULL_HANDLE;
+                    if (!is_fs) {
+                        st.vs = s, st.samples = 1, st.depth_clamp = 1;
+                        PrKey pk = {.kind = LIB_PR, .vs = s, .clamp = gk.clamp};
+                        pipe = lib_create_in(LIB_PR, &st, &gk, lay, &pk, W->cache);
+                        if (pipe) plat_inc32(&W->vs_ok);
+                        else plat_inc32(&W->failed);
+                    } else {
+                        st.fs = s, st.samples = 1;
+                        FsKey fk = {.kind = LIB_FS, .fs = s, .samples = 1};
+                        pipe = lib_create_in(LIB_FS, &st, &gk, lay, &fk, W->cache);
+                        if (pipe) plat_inc32(&W->fs_ok);
+                        else plat_inc32(&W->failed);
+                    }
+                    if (pipe) vkDestroyPipeline(P.device, pipe, NULL);
+                    vkDestroyPipelineLayout(P.device, lay, NULL);
+                } else {
+                    plat_inc32(&W->failed);
+                }
+                vkDestroyDescriptorSetLayout(P.device, dsl, NULL);
+            } else {
+                plat_inc32(&W->failed);
+            }
+        } else if (stage == GFX_STAGE_CS) {
+            Bindings B = {0};
+            if (!add_stage(&B, s, 0)) {
+                plat_inc32(&W->failed);
+                gfx_shader_free_ephemeral(s);
+                continue;
+            }
+            int64_t total = warm_sort_bindings(&B);
+            if (total < 0) {
+                plat_inc32(&W->failed);
+                gfx_shader_free_ephemeral(s);
+                continue;
+            }
+            int push = !P.draw_cache && total <= (int64_t)P.max_push;
+            VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                   .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
+                                                   .bindingCount = B.n, .pBindings = B.b};
+            VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+            VkPipelineLayout lay = VK_NULL_HANDLE;
+            if (vkCreateDescriptorSetLayout(P.device, &dci, NULL, &dsl) == VK_SUCCESS) {
+                VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                                  .setLayoutCount = 1, .pSetLayouts = &dsl};
+                if (vkCreatePipelineLayout(P.device, &lci, NULL, &lay) == VK_SUCCESS) {
+                    int fs_mode = gfx_shader_first_store(s);
+                    int any_ok = 0;
+                    for (uint32_t f = 0; f <= (uint32_t)(fs_mode > 0 ? 2 : 0); f++) {
+                        VkPipeline pipe = compute_create_in(s, lay, f, W->cache);
+                        if (pipe) vkDestroyPipeline(P.device, pipe, NULL), any_ok = 1;
+                    }
+                    if (any_ok) plat_inc32(&W->cs_ok);
+                    else plat_inc32(&W->failed);
+                    vkDestroyPipelineLayout(P.device, lay, NULL);
+                } else {
+                    plat_inc32(&W->failed);
+                }
+                vkDestroyDescriptorSetLayout(P.device, dsl, NULL);
+            } else {
+                plat_inc32(&W->failed);
+            }
+        } else {
+            plat_inc32(&W->skipped);
+        }
+        gfx_shader_free_ephemeral(s);
+    }
+}
+
+int vk_pipeline_warm_spirv(void) {
+    double t0 = now_ms();
+    if (!ensure_init()) {
+        rt_log("vk_pipeline: warm-shaders: Vulkan device init failed");
+        return 1;
+    }
+    const char *dir = gfx_shader_prepared_dir();
+    WarmSpirv W = {0};
+    if (!plat_file_list(dir, ".res.json", warm_list_cb, &W) || !W.n) {
+        rt_log("vk_pipeline: warm-shaders: no prepared shaders found in %s", dir);
+        free(W.keys);
+        vk_pipeline_shutdown();
+        vk_shutdown();
+        return 1;
+    }
+    VkPipelineCacheCreateInfo cci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (vkCreatePipelineCache(P.device, &cci, NULL, &W.cache) != VK_SUCCESS) W.cache = VK_NULL_HANDLE;
+    int cpus = (int)plat_cpu_count();
+    int max_t = 24;
+    float used = 0, total = 0, proc = 0;
+    plat_mem_info(&used, &total, &proc);
+    if (total > 0 && total < 14 * 1024) max_t = 8;
+    int nt = cpus > max_t ? max_t : cpus;
+    if (nt < 1) nt = 1;
+    rt_log("vk_pipeline: warm-shaders: warming %zu prepared shaders from %s on %d threads (GPL %s)",
+           W.n, dir, nt, P.gpl && P.indep ? "on" : "off (compute only)");
+    PlatThread *th[32];
+    int spawned = 0;
+    for (int i = 0; i < nt && i < 32; i++)
+        if ((th[spawned] = plat_thread_new(warm_spirv_worker, &W, "warm shaders"))) spawned++;
+    if (!spawned) warm_spirv_worker(&W);
+    for (int i = 0; i < spawned; i++) {
+        while (!plat_thread_join_ns(th[i], 2000000000u)) {
+            int32_t done = W.vs_ok + W.fs_ok + W.cs_ok + W.failed + W.skipped;
+            rt_log("vk_pipeline: warm-shaders: %d / %zu (vs %d, fs %d, cs %d, failed %d) %.1f s",
+                   done, W.n, (int)W.vs_ok, (int)W.fs_ok, (int)W.cs_ok, (int)W.failed, (now_ms() - t0) / 1000.0);
+        }
+    }
+    rt_log("vk_pipeline: warm-shaders: done in %.1f s - %d VS + %d FS + %d CS warmed (%d failed, %d skipped) into GPU driver cache",
+           (now_ms() - t0) / 1000.0, (int)W.vs_ok, (int)W.fs_ok, (int)W.cs_ok, (int)W.failed, (int)W.skipped);
+    if (W.cache) vkDestroyPipelineCache(P.device, W.cache, NULL);
+    free(W.keys);
+    vk_pipeline_shutdown();
+    vk_shutdown();
+    return 0;
+}
 

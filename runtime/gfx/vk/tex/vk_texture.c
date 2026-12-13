@@ -191,6 +191,7 @@ void vk_texture_census(VkTexCensus *s) {
 }
 
 void vk_texture_shutdown(void) {
+    vk_texture_astc_shutdown();
     VkCtx *c = vk_ctx();
     lock();
     Tex **list = malloc(sizeof *list * (size_t)(by_key.n + 1));

@@ -145,7 +145,7 @@ static void prepared_paths(void) {
     plat_once(&once, prepared_init, NULL);
 }
 
-static GfxShader *prepared_load(const uint8_t key[32], const uint8_t *control) {
+static GfxShader *prepared_load_raw(const uint8_t key[32], const uint8_t *control, const uint8_t *cs_table) {
     char hex[65], p[PATH_CAP + 80];
     key_hex(key, hex);
     uint64_t spv_size = 0, res_size = 0;
@@ -179,9 +179,31 @@ static GfxShader *prepared_load(const uint8_t key[32], const uint8_t *control) {
             s->cs_table[4] = control[0xa9];
             s->cs_known = 1;
         }
+    } else if (cs_table) {
+        memcpy(s->cs_table, cs_table, 5);
+        s->cs_known = 1;
     }
     reflect(s);
-    return mem_insert(s);
+    return s;
+}
+
+static GfxShader *prepared_load(const uint8_t key[32], const uint8_t *control) {
+    GfxShader *s = prepared_load_raw(key, control, NULL);
+    return s ? mem_insert(s) : NULL;
+}
+
+const char *gfx_shader_prepared_dir(void) {
+    prepared_paths();
+    return prepared_dir;
+}
+
+GfxShader *gfx_shader_load_ephemeral(const uint8_t key[32]) {
+    prepared_paths();
+    return prepared_load_raw(key, NULL, NULL);
+}
+
+void gfx_shader_free_ephemeral(GfxShader *s) {
+    if (s) shader_free(s);
 }
 
 // ---- integer vertex attributes and colour outputs (gfx_spirv_io.c)
@@ -595,6 +617,14 @@ const GfxShader *gfx_shader_load_input(const uint8_t iid[32]) {
     prepared_paths();
     GfxShader *s = mem_find(iid);
     return s ? s : prepared_load(iid, NULL);
+}
+
+const GfxShader *gfx_shader_load_compute(const uint8_t iid[32], const uint8_t cs_table[5]) {
+    prepared_paths();
+    GfxShader *s = mem_find(iid);
+    if (s) return s;
+    s = prepared_load_raw(iid, NULL, cs_table);
+    return s ? mem_insert(s) : NULL;
 }
 
 // The shaders named by pipeline key records, loaded (out[i] NULL when one is missing). Off from run49 to 06/11/2026: the

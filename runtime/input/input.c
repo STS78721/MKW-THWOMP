@@ -38,6 +38,7 @@ static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open game
 static unsigned pad_layout_seen;
 static volatile int32_t pad_layout_shown = -1;   // pad_layout for the menu (any thread), -1 without a gamepad
 static volatile int32_t last_device;           // INPUT_DEVICE_* the player used last, 0 none yet (input_last_device)
+static volatile int32_t latest_sticks[4];      // lock-free snapshot (lx, ly, rx, ry) for late-latch Frame Warp
 static SDL_JoystickID sensor_pad[8]; // by player: the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok[8];             // ... and it has both sensors, enabled
 static int motion_thread;            // 0 not started, 1 running, -1 off (MKW_MOTION=0, no SDL)
@@ -455,7 +456,19 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     if (overlay) menu_perf_cycle();
     stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
+    __atomic_store_n(&latest_sticks[0], sl[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&latest_sticks[1], sl[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&latest_sticks[2], sr[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&latest_sticks[3], sr[1], __ATOMIC_RELAXED);
     *buttons = b; *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
+}
+
+void input_latest_sticks(float *lx, float *ly, float *rx, float *ry) {
+    const float inv = 1.0f / (float)STICK_MAX;
+    if (lx) *lx = (float)__atomic_load_n(&latest_sticks[0], __ATOMIC_RELAXED) * inv;
+    if (ly) *ly = (float)__atomic_load_n(&latest_sticks[1], __ATOMIC_RELAXED) * inv;
+    if (rx) *rx = (float)__atomic_load_n(&latest_sticks[2], __ATOMIC_RELAXED) * inv;
+    if (ry) *ry = (float)__atomic_load_n(&latest_sticks[3], __ATOMIC_RELAXED) * inv;
 }
 
 // Text entry (swkbd_*.c): while it is open the game reads no input, as behind the keyboard applet; after it closes

@@ -28,6 +28,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "nvn_api.h"
+#include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
@@ -69,7 +70,8 @@ enum { WHY_REPORT, WHY_RESET, WHY_COND, WHY_QUEUE, WHY_FEW, WHY_BUSY, WHY_N };
 
 static struct {
     int mode, walk_diag, threads, chunk_draws, first_draws, reverse, warm, depth_off;
-    int auto_hot, auto_idle, workers_up;   // MKW_REPLAY_PAR=auto: armed after >=4200-draw sub; lazy worker spawn
+    int auto_hot, auto_idle, workers_up;   // MKW_REPLAY_PAR=auto: armed after >=auto_hi-draw sub; lazy worker spawn
+    int auto_hi, auto_lo;                  // draw thresholds for auto parallel replay (2200/1800 on >=8 threads, 4000/3300 below)
     int order[MAX_CHUNKS], norder;   // MKW_REPLAY_PAR_ORDER=a,b,c...: the first chunks taken in that order
     int cut, cut_op;                 // MKW_REPLAY_PAR_CUT, MKW_REPLAY_PAR_CUT_OP
     int oplog[2];                    // MKW_REPLAY_PAR_OPLOG
@@ -312,10 +314,23 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C, int mv
         case OP_COPY_B2T:
             if (((const p_copy_b2t *)a)->tex) vk_texture_get(((const p_copy_b2t *)a)->tex);
             break;
-        case OP_COPY_T2T:
-            if (((const p_copy_t2t *)a)->src) vk_texture_get(((const p_copy_t2t *)a)->src);
-            if (((const p_copy_t2t *)a)->dst) vk_texture_get(((const p_copy_t2t *)a)->dst);
+        case OP_COPY_T2T: {
+            const p_copy_t2t *ct = a;
+            const VkTexImage *di = ct->dst ? vk_texture_get(ct->dst) : NULL;
+            // astc_into_sparse() decodes ASTC source blocks straight from guest storage into the sparse BC7 array so
+            // 8192x8192 source textures never allocate phantom 85 MiB Vulkan images or double-decode on the GPU.
+            int skip_src = 0;
+            if (ct->src && ct->src->mem && ct->dst && (ct->dst->d.flags & NVN_TEXTURE_FLAGS_SPARSE) &&
+                ct->src->d.target != NVN_TEXTURE_TARGET_3D && di && vk_sparse_is(di->image) &&
+                (di->format == VK_FORMAT_BC7_SRGB_BLOCK || di->format == VK_FORMAT_BC7_UNORM_BLOCK)) {
+                TexVkFormat fs, fd;
+                if (tex_vk_format(ct->src->d.format, &fs) && fs.astc_bw &&
+                    tex_vk_format(ct->dst->d.format, &fd) && fd.astc_bw == fs.astc_bw && fd.astc_bh == fs.astc_bh)
+                    skip_src = 1;
+            }
+            if (ct->src && !skip_src) vk_texture_get(ct->src);
             break;
+        }
         case OP_CLEAR_TEX:
             if (((const p_clear_tex *)a)->tex) vk_texture_get(((const p_clear_tex *)a)->tex);
             break;
@@ -482,6 +497,10 @@ static void setup(void) {
     if (e) P.threads = atoi(e);
     else if (P.mode == 3) P.threads = cpus >= 10 ? 5 : cpus >= 6 ? 3 : cpus >= 4 ? 2 : 0;
     else P.threads = cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
+    P.auto_hi = cpus >= 8 ? 2200 : 4000;
+    P.auto_lo = cpus >= 8 ? 1800 : 3300;
+    e = cfg_get("MKW_REPLAY_PAR_AUTO_DRAWS");
+    if (e && atoi(e) > 0) P.auto_hi = atoi(e), P.auto_lo = P.auto_hi * 4 / 5;
     if (P.mode == 3 && !e && P.threads == 0) P.mode = 0;   // <4 logical cores: stay serial
     if (P.threads < 0) P.threads = 0;   // 0: the chunks in order on the replay thread (a check of the chunking alone)
     // MKW_REPLAY_PAR_DEPTH=0 (a measurement): as before 07/11/2026, chunks after the first clear depth layer by layer
@@ -568,7 +587,7 @@ static void send_ready(int wait) {
 
 void vk_exec_par_note_draws(uint64_t draws) {
     if (P.mode != 3) return;
-    if (draws >= 4000 || (P.auto_hot > 0 && draws >= 3300)) {
+    if (draws >= (uint64_t)P.auto_hi || (P.auto_hot > 0 && draws >= (uint64_t)P.auto_lo)) {
         P.auto_hot = 60, P.auto_idle = 0;
     } else if (P.auto_hot > 0) {
         if (draws >= 500) P.auto_hot--;
@@ -598,7 +617,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     uint64_t t0 = kern_now_ns();
     if (!plan(ex, handles, n, P.chunk_draws, mv_plan)) return 0;
     if (P.mode == 3) {
-        if (P.plan_draws >= 3300) P.auto_hot = 60, P.auto_idle = 0;
+        if (P.plan_draws >= P.auto_lo) P.auto_hot = 60, P.auto_idle = 0;
         else {
             if (mv_plan) vk_mv_par_plan_commit(0);
             if (P.plan_draws >= 500 && P.auto_hot > 0) P.auto_hot--;
@@ -616,8 +635,8 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
             if (!plat_thread_spawn(worker_main, (void *)(intptr_t)t, "vk chunks", 0))
                 rt_fatal("vk: cannot start a replay chunk thread");
         P.workers_up = 1;
-        rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread, auto on split-screen (MKW_REPLAY_PAR)",
-               P.chunk_draws, P.threads);
+        rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread, auto (>= %d draws, MKW_REPLAY_PAR)",
+               P.chunk_draws, P.threads, P.auto_hi);
     }
     uint64_t t1 = kern_now_ns();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.t_job = t1;

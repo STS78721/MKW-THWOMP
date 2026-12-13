@@ -26,6 +26,7 @@
 #endif
 
 #include "vk.h"
+#include "vk_framewarp.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -176,6 +177,7 @@ void vk_dlss_abort_pre_device(void) {
 }
 
 void vk_dlss_shutdown(VkCtx *c) {
+    vk_framewarp_shutdown(c);
     // Streamline must shut down while VkDevice and VkInstance are still alive.
     sl_shim_shutdown();
     if (c && c->device) {
@@ -694,7 +696,12 @@ VkImage vk_dlss_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
     // FG must not run without HUD-less + UI tags: otherwise Streamline warps menus/HUD with scene MVs (smear).
     // Ortho / 2D menus: keep DLSS SR but pause FG for this present.
     unsigned fi = D.fg_i & 1;
+    int fw_on = vk_framewarp_active() && !skip && !s.ortho && f.color_view != VK_NULL_HANDLE;
+    if (fw_on && (!D.hudless[fi] || !D.ui[fi])) {
+        if (!fg_images(c, out_w, out_h)) fw_on = 0;
+    }
     int write_fg = s.fg && !skip && !s.ortho && D.hudless[fi] && D.ui[fi] && f.color_view;
+    int write_split = write_fg || fw_on;
     if (s.fg && !skip && !write_fg) {
         sl_shim_fg_clear_tags(cb, s.frame_index, out_w, out_h, s.bb_rect);
         static uint64_t skip_n, skip_log;
@@ -706,7 +713,7 @@ VkImage vk_dlss_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
     // DLSS's picture -> the window's (sRGB-encoded); the game's own and the bias hint for MKW_DLSS_MASK
     barrier(cb, D.out, VK_IMAGE_LAYOUT_GENERAL);
     barrier(cb, D.comp, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (write_fg) {
+    if (write_split) {
         barrier(cb, D.hudless[fi], VK_IMAGE_LAYOUT_UNDEFINED);
         barrier(cb, D.ui[fi], VK_IMAGE_LAYOUT_UNDEFINED);
     }
@@ -717,8 +724,8 @@ VkImage vk_dlss_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
         {D.linear, f.bias_view, VK_IMAGE_LAYOUT_GENERAL},
         {D.linear, f.color_view ? f.color_view : D.in_v[cur], VK_IMAGE_LAYOUT_GENERAL},
         {D.linear, D.in_v[cur], VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, write_fg ? D.hudless_v[fi] : D.comp_v, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, write_fg ? D.ui_v[fi] : D.comp_v, VK_IMAGE_LAYOUT_GENERAL}};
+        {VK_NULL_HANDLE, write_split ? D.hudless_v[fi] : D.comp_v, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, write_split ? D.ui_v[fi] : D.comp_v, VK_IMAGE_LAYOUT_GENERAL}};
     VkWriteDescriptorSet w[8];
     for (uint32_t i = 0; i < 8; i++)
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i, .descriptorCount = 1,
@@ -732,7 +739,7 @@ VkImage vk_dlss_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
         {(float)src_w, (float)src_h},
         {(float)out_w, (float)out_h},
         (float)mask,
-        write_fg ? 1.0f : 0.0f};
+        write_split ? 1.0f : 0.0f};
     // Manual Streamline hooking: route CmdBindPipeline through the interposer after slEvaluateFeature so
     // sl.common's missing auto-hooks do not leave the command buffer in a bad state for DLSS-G.
     PFN_vkCmdBindPipeline bind_pipe = (PFN_vkCmdBindPipeline)vk_dlss_proc("vkCmdBindPipeline");
@@ -742,9 +749,15 @@ VkImage vk_dlss_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
     vkCmdPushConstants(cb, D.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (out_w + 7) / 8, (out_h + 7) / 8, 1);
     barrier(cb, D.comp, VK_IMAGE_LAYOUT_GENERAL);
-    if (write_fg) {
+    if (write_split) {
         barrier(cb, D.hudless[fi], VK_IMAGE_LAYOUT_GENERAL);
         barrier(cb, D.ui[fi], VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (fw_on) {
+        vk_framewarp_record(cb, c, D.hudless_v[fi], D.ui_v[fi], f.depth_view, D.comp, D.comp_v, out_w, out_h, f.cam,
+                            s.ortho, f.frame, slot);
+    }
+    if (write_fg) {
         s.hudless = (SlShimImage){D.hudless[fi], D.hudless_v[fi], VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, COMP_USAGE};
         s.ui = (SlShimImage){D.ui[fi], D.ui_v[fi], VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, COMP_USAGE};
         if (sl_shim_tag_fg(cb, &s))

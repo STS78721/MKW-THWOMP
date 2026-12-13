@@ -98,8 +98,9 @@ static char *join(const char *dir, const char *name) {
 static volatile int32_t save_writers, save_dirty;
 static volatile int64_t save_changed_ns;
 static void save_wait_commit(void);
+static void save_wait_work(void);
 static void save_touched(void) {
-    save_wait_commit();   // every change to save data comes here first: none lands in a commit's snapshot
+    save_wait_work();   // wait only while work_root is being snapshotted (~1 ms), never for background fsync/swap
     plat_xchg64(&save_changed_ns, (int64_t)plat_now_ns());
     plat_xchg32(&save_dirty, 1);
 }
@@ -506,23 +507,85 @@ static void work_discard(void) {
     if (remove_tree(work_root)) rt_log("fs: save working copy not fully deleted (a file still open?)");
 }
 
+// Flush newly copied (non-hard-linked) files and directories in a staged commit tree to disk.
+static int fsync_tree(const char *dir, const char *base) {
+    Listing l;
+    if (list_dir(dir, &l)) return -1;
+    int bad = 0;
+    for (int i = 0; i < l.n && !bad; i++) {
+        if (l.e[i].kind == PLAT_FS_LINK) continue;
+        char *d = join(dir, l.e[i].name);
+        char *b = base ? join(base, l.e[i].name) : NULL;
+        if (b && !exists(b)) free(b), b = NULL;
+        if (l.e[i].kind == PLAT_FS_DIR) {
+            bad = fsync_tree(d, b);
+        } else if (!b || !same_inode(d, b)) {
+            PlatFile *f = plat_fs_open(d, 1, NULL);
+            if (f) {
+                if (!plat_file_fsync(f)) bad = -1;
+                plat_file_close(f);
+            }
+            if (!bad && crashed()) bad = -1;
+        }
+        free(d);
+        free(b);
+    }
+    listing_free(l.e, l.n);
+    if (!bad) plat_fs_sync_dir(dir);
+    return bad;
+}
+
+// The background commit: commit_pending while the worker runs; work_busy only while copy_tree reads work_root (~1 ms)
+// so save_touched never stalls on Windows FlushFileBuffers / directory swap. Burst Commits coalesce via commit_wanted.
+static PlatMutex pend_lock = PLAT_MUTEX_INIT;
+static PlatCond pend_cv = PLAT_COND_INIT;
+static volatile int32_t commit_pending, work_busy, commit_wanted;
+
+static void save_release_work(void) {
+    plat_mutex_lock(&pend_lock);
+    work_busy = 0;
+    plat_mutex_unlock(&pend_lock);
+    plat_cond_broadcast(&pend_cv);
+}
+
+static void save_wait_work(void) {
+    if (!__atomic_load_n(&work_busy, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&pend_lock);
+    while (work_busy) plat_cond_wait(&pend_cv, &pend_lock);
+    plat_mutex_unlock(&pend_lock);
+}
+
 // Commit of the save mount, tx_lock held. Steps (1) to (5) above; a failure before (2) leaves the newest save as it
 // was, one after it leaves the commit waiting in ready_root.
-static uint32_t save_commit_locked(void) {
+static uint32_t save_commit_locked(int async_release) {
     uint64_t t0 = plat_now_ns(), bytes = 0;
     int nfiles = 0, linked = 0;
     tx_step = tx_dead = 0;
     const char *base = exists(newest_save()) ? newest_save() : NULL;
-    if (remove_tree(new_root) || copy_tree(work_root, new_root, base, 1, &nfiles, &linked, &bytes)) {
+    // Fast snapshot of work_root into new_root without fsync (when async_release) so save_touched unblocks in ~1 ms.
+    int inline_durable = !async_release || tx_crash_at != 0;
+    if (remove_tree(new_root) || copy_tree(work_root, new_root, base, inline_durable, &nfiles, &linked, &bytes)) {
+        if (async_release) save_release_work();
         if (tx_dead) return FS_R_INVALID_ARGUMENT;
         rt_log("fs: save commit: copying the working copy failed; the newest save is unchanged");
+        remove_tree(new_root);
+        return FS_R_INVALID_ARGUMENT;
+    }
+    if (async_release) {
+        // Clear save_dirty before releasing work_root so any write after release re-dirties cleanly.
+        plat_xchg32(&save_dirty, 0);
+        save_release_work();
+    }
+    if (!inline_durable && fsync_tree(new_root, base)) {
+        if (tx_dead) return FS_R_INVALID_ARGUMENT;
+        rt_log("fs: save commit: flushing the staging copy failed; the newest save is unchanged");
         remove_tree(new_root);
         return FS_R_INVALID_ARGUMENT;
     }
     if (crashed()) return FS_R_INVALID_ARGUMENT;
     if (base && linked == nfiles && same_tree(new_root, base)) {   // the game rewrote equal bytes: no save, no backup
         remove_tree(new_root);
-        plat_xchg32(&save_dirty, 0);
+        if (!async_release) plat_xchg32(&save_dirty, 0);
         int waits = swap_in();
         if (tx_dead) return FS_R_INVALID_ARGUMENT;
         rt_log("fs commit save: %d files, none changed, in %.0f ms%s", nfiles, (plat_now_ns() - t0) / 1e6,
@@ -539,7 +602,7 @@ static uint32_t save_commit_locked(void) {
     ready_seq++;
     if (*ready_root) remove_tree(ready_root);   // superseded: the working copy it was made from held all of it
     snprintf(ready_root, sizeof ready_root, "%s", ready);
-    plat_xchg32(&save_dirty, 0);
+    if (!async_release) plat_xchg32(&save_dirty, 0);
     if (crashed()) return FS_R_INVALID_ARGUMENT;
     int waits = swap_in();
     if (tx_dead) return FS_R_INVALID_ARGUMENT;
@@ -548,52 +611,77 @@ static uint32_t save_commit_locked(void) {
     return 0;
 }
 
-// The background commit: commit_pending from the game's Commit until the thread has run save_commit_locked.
-static PlatMutex pend_lock = PLAT_MUTEX_INIT;
-static PlatCond pend_cv = PLAT_COND_INIT;
-static volatile int32_t commit_pending;
-
 static void save_wait_commit(void) {
-    if (!plat_cas32(&commit_pending, 0, 0)) return;
+    if (!__atomic_load_n(&commit_pending, __ATOMIC_ACQUIRE) && !__atomic_load_n(&commit_wanted, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&pend_lock);
-    while (commit_pending) plat_cond_wait(&pend_cv, &pend_lock);
+    while (commit_pending || commit_wanted) plat_cond_wait(&pend_cv, &pend_lock);
     plat_mutex_unlock(&pend_lock);
 }
 
 void fs_save_flush(void) { save_wait_commit(); }
 
-static uint32_t commit_run(void) {
-    plat_mutex_lock(&tx_lock);
-    uint32_t r = save_commit_locked();
-    plat_dec32(&save_writers);
-    plat_mutex_unlock(&tx_lock);
-    plat_mutex_lock(&pend_lock);
-    commit_pending = 0;
-    plat_mutex_unlock(&pend_lock);
-    plat_cond_broadcast(&pend_cv);
-    return r;
+static uint32_t commit_run(int async_release) {
+    uint32_t r = 0;
+    for (;;) {
+        plat_mutex_lock(&tx_lock);
+        r = save_commit_locked(async_release);
+        plat_mutex_unlock(&tx_lock);
+        plat_mutex_lock(&pend_lock);
+        if (async_release && commit_wanted && plat_cas32(&save_dirty, 0, 0)) {
+            commit_wanted = 0;
+            work_busy = 1;
+            plat_mutex_unlock(&pend_lock);
+            continue;
+        }
+        commit_wanted = 0;
+        work_busy = 0;
+        commit_pending = 0;
+        plat_dec32(&save_writers);
+        plat_mutex_unlock(&pend_lock);
+        plat_cond_broadcast(&pend_cv);
+        return r;
+    }
 }
 
 static void commit_main(void *arg) {
     (void)arg;
-    commit_run();
+    commit_run(1);
     return;
 }
 
 static uint32_t save_commit(void) {
-    save_wait_commit();   // the previous Commit
     static int quiet;
+    if (tx_crash_at) {
+        save_wait_commit();
+        if (!plat_cas32(&save_dirty, 0, 0)) return 0;
+        plat_inc32(&save_writers);
+        plat_mutex_lock(&pend_lock);
+        commit_pending = 1;
+        work_busy = 1;
+        plat_mutex_unlock(&pend_lock);
+        return commit_run(0);
+    }
+    plat_mutex_lock(&pend_lock);
     if (!plat_cas32(&save_dirty, 0, 0)) {
+        plat_mutex_unlock(&pend_lock);
         if (!quiet++) rt_log("fs commit save: nothing changed (logged once)");
         return 0;
     }
+    if (commit_pending) {
+        // Coalesce burst commits (MKW fires 7 sequential Commits after races) without blocking the game thread.
+        commit_wanted = 1;
+        plat_mutex_unlock(&pend_lock);
+        return 0;
+    }
     plat_inc32(&save_writers);   // fs_save_busy until the thread is done
-    plat_xchg32(&commit_pending, 1);
+    commit_pending = 1;
+    work_busy = 1;
+    plat_mutex_unlock(&pend_lock);
     if (plat_thread_spawn(commit_main, NULL, "save commit", 0)) {
         return 0;
     }
     rt_log("fs: cannot start the save commit thread; committing on the game thread");
-    return commit_run();
+    return commit_run(0);
 }
 
 // ---- storage roots

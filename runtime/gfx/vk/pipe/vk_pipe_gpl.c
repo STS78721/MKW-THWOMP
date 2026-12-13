@@ -54,8 +54,9 @@ VkPipelineLayout half_layout(Layout *l, int h) {
     return l->half[h];
 }
 
-// Builds one library from the pipeline's state; key is the library's key (PrKey: fin holds the added outputs).
-static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPipelineLayout lay, const void *key) {
+// Builds one library from the pipeline's state into cache; key is the library's key (PrKey: fin holds the added outputs).
+VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, VkPipelineLayout lay, const void *key,
+                         VkPipelineCache cache) {
     static const VkGraphicsPipelineLibraryFlagsEXT part[4] = {
         VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT};
@@ -166,11 +167,15 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         rt_log("vk_pipeline: compiling %s %s thread %u", kind == LIB_PR ? "vs" : "fs", sk ? hex : "(none)", plat_thread_id());
         fflush(stderr);
     }
-    if (vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(P.device, cache, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
 out:
     pipe_mod_free(&m);
     free(patched);
     return pipe;
+}
+
+static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPipelineLayout lay, const void *key) {
+    return lib_create_in(kind, s, k, lay, key, P.cache);
 }
 
 // The cached library for key. Caller holds P.lock. build 0: lookup only (VK_NULL_HANDLE and *miss when absent);

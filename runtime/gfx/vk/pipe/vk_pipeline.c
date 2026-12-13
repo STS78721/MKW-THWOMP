@@ -55,6 +55,7 @@
 #include "nvn_hmap.h"
 #include "platform/platform.h"
 #include "tex.h"
+#include "ui/menu/menu.h"
 
 #define LOG_ONCE(...) do { static volatile int32_t once_; if (!plat_xchg32(&once_, 1)) rt_log(__VA_ARGS__); } while (0)
 
@@ -1284,15 +1285,23 @@ static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
-    if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
-    if (now - last_ms < 20000) return;
+    if (!last_ms) last_ms = now;
+    if ((*(volatile uint32_t *)&K.pend_n || __atomic_load_n(&xkeys_pend_n, __ATOMIC_RELAXED)) && now - last_keys >= 2000)
+        last_keys = now, keys_flush();
+    int in_menu = menu_is_open();
+    uint64_t min_interval = in_menu ? 10000 : 120000;
+    if (now - last_ms < min_interval) return;
     // Not in a race (#533, perf-deck: 0.3-1.1 s hitches mid-race on the Deck): the copy holds the driver's cache lock,
-    // which the replay's fast links wait on. The keys above still go every 2 s; the cache follows at the next menu.
-    if (race_scene_on()) return;
+    // which the replay's fast links wait on. Free Roam is also active driving (race_scene_on() is 0), so outside the F1
+    // menu only flush the binary cache after >= 64 new pipelines and >= 120 s; keys still flush every 2 s and shutdown
+    // always saves.
+    if (!in_menu && race_scene_on()) return;
     VkPipeStats s;
     vk_pipeline_stats(&s);
-    if (s.graphics + s.compute == last_n) return;
-    last_n = s.graphics + s.compute, last_ms = now;
+    uint64_t cur = s.graphics + s.compute;
+    if (cur <= last_n) return;
+    if (!in_menu && cur - last_n < 64) return;
+    last_n = cur, last_ms = now;
     vk_pipeline_save();
 }
 

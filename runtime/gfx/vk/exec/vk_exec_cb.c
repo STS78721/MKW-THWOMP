@@ -49,11 +49,14 @@ _Thread_local uint64_t cur_fence;
 // of being destroyed and created again for the next one: each creation is a driver memory allocation (on Windows an
 // allocation, a map and a paging-fence wait on the CPU), about ten of them per frame inside the replay.
 #define SPARE_POOLS 64
-#define SPARE_CHUNKS 16
+#define SPARE_CHUNKS 32
+#define SPARE_BIG_CHUNKS 8
+#define BIG_CHUNK_MAX (32ull << 20)
 static PlatMutex spare_lock = PLAT_MUTEX_INIT;
 static VkDescriptorPool spare_pool[SPARE_POOLS];
 static Chunk spare_chunk[SPARE_CHUNKS];
-static int nspare_pool, nspare_chunk;
+static Chunk spare_big[SPARE_BIG_CHUNKS];
+static int nspare_pool, nspare_chunk, nspare_big;
 
 static void written_one(void *ctx, int i) {
     const CbRes *r = ctx;
@@ -82,8 +85,14 @@ static void cb_done(void *arg) {   // completion thread
     }
     for (int i = 0; i < r->nchunks; i++) {
         plat_mutex_lock(&spare_lock);
-        int kept = r->chunks[i].size == CHUNK_BYTES && nspare_chunk < SPARE_CHUNKS;
-        if (kept) spare_chunk[nspare_chunk++] = r->chunks[i];
+        int kept = 0;
+        if (r->chunks[i].size == CHUNK_BYTES && nspare_chunk < SPARE_CHUNKS) {
+            spare_chunk[nspare_chunk++] = r->chunks[i];
+            kept = 1;
+        } else if (r->chunks[i].size > CHUNK_BYTES && r->chunks[i].size <= BIG_CHUNK_MAX && nspare_big < SPARE_BIG_CHUNKS) {
+            spare_big[nspare_big++] = r->chunks[i];
+            kept = 1;
+        }
         plat_mutex_unlock(&spare_lock);
         if (!kept) vmaDestroyBuffer(c->vma, r->chunks[i].buf, r->chunks[i].alloc);
     }
@@ -107,10 +116,26 @@ uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
         if (r->nchunks == r->cchunks) r->chunks = grow(r->chunks, &r->cchunks, sizeof *r->chunks);
         c = &r->chunks[r->nchunks];
         uint64_t n = size > CHUNK_BYTES ? size : CHUNK_BYTES;
+        if (n > CHUNK_BYTES && n <= BIG_CHUNK_MAX) {
+            // Round oversized transient chunks up to 4 MiB granularity so 8-18 MiB buffers reuse cleanly from spare_big.
+            n = (n + (4ull << 20) - 1) & ~((4ull << 20) - 1);
+        }
         int reused = 0;
         if (n == CHUNK_BYTES) {
             plat_mutex_lock(&spare_lock);
             if (nspare_chunk) *c = spare_chunk[--nspare_chunk], reused = 1;
+            plat_mutex_unlock(&spare_lock);
+        } else if (n <= BIG_CHUNK_MAX) {
+            plat_mutex_lock(&spare_lock);
+            int best = -1;
+            for (int i = 0; i < nspare_big; i++) {
+                if (spare_big[i].size >= n && (best < 0 || spare_big[i].size < spare_big[best].size)) best = i;
+            }
+            if (best >= 0) {
+                *c = spare_big[best];
+                spare_big[best] = spare_big[--nspare_big];
+                reused = 1;
+            }
             plat_mutex_unlock(&spare_lock);
         }
         if (reused) {
@@ -241,7 +266,8 @@ void vk_exec_cb_shutdown(void) {
     VkCtx *c = vk_ctx();
     for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL);
     for (int i = 0; i < nspare_chunk; i++) vmaDestroyBuffer(c->vma, spare_chunk[i].buf, spare_chunk[i].alloc);
-    nspare_pool = nspare_chunk = 0;
+    for (int i = 0; i < nspare_big; i++) vmaDestroyBuffer(c->vma, spare_big[i].buf, spare_big[i].alloc);
+    nspare_pool = nspare_chunk = nspare_big = 0;
 }
 
 // ---- state recorded outside descriptors

@@ -116,11 +116,27 @@ static GoneRange gone[GONE_N];
 static uint32_t gone_at;
 static volatile int32_t n_gone_hits;
 
+static inline void note_pool_fence(PoolRec *r) {
+    uint64_t f = vk_sync_issued() + 1;
+    if (__atomic_load_n(&r->last_fence, __ATOMIC_RELAXED) < f)
+        __atomic_store_n(&r->last_fence, f, __ATOMIC_RELEASE);
+}
+
 int vk_pool_needs_drain(const pool_t *p) {
+    static int always = -1;
+    if (always < 0) {
+        const char *e = cfg_get("MKW_POOL_FINI_DRAIN");
+        always = e && *e && atoi(e) != 0;
+    }
     plat_mutex_lock_shared(&pool_lock);
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)p->mem, 0);
     const PoolRec *r = e && e->key == p ? e->buf : NULL;
-    int need = r && r->kind == POOL_IMPORT && r->mem;   // imported or placed: its GPU storage is guest memory
+    int need = 0;
+    if (r && r->kind == POOL_IMPORT && r->mem) {
+        // Only drain the replay queue when the submission currently being recorded resolved this pool
+        // (last_fence > issued). Older finalized pools already had their last GPU use waited on by the game.
+        need = always ? 1 : (__atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE) > vk_sync_issued());
+    }
     plat_mutex_unlock_shared(&pool_lock);
     return need;
 }
@@ -159,10 +175,17 @@ void vk_pool_fini(pool_t *p) {
     // loading a course, live35).
     int guest_storage = r->kind == POOL_IMPORT && r->mem;   // not a shadow, nor a lazy pool never backed
     if (r->used && guest_storage) {
-        vk_upload_flush(1);
-        vk_queue_lock();
-        vkQueueWaitIdle(c->gfx_queue);
-        vk_queue_unlock();
+        uint64_t issued = vk_sync_issued();
+        uint64_t lf = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
+        if (!lf) lf = issued;
+        if (lf > vk_sync_fence_done()) {
+            vk_upload_flush(1);
+            if (!issued || lf > issued || !vk_sync_fence_wait(lf, UINT64_MAX)) {
+                vk_queue_lock();
+                vkQueueWaitIdle(c->gfx_queue);
+                vk_queue_unlock();
+            }
+        }
     } else if (r->used && r->kind != POOL_VIRT) {
         vk_upload_flush(1);
     }
@@ -292,6 +315,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->cls = h->cls;
         out->pool = h->pool;
         if (h->alloc) out->alloc_offset = out->offset;
+        if (h->pool) note_pool_fence((PoolRec *)h->pool);
         if (vk_guard_on() && h->pool) vk_guard_note(&((PoolRec *)h->pool)->use);
         if (shadow_live && h->pool && ((PoolRec *)h->pool)->smap && !((PoolRec *)h->pool)->stouched) shadow_touch(h->pool);
         if (race_on > 0 && h->pool && ((PoolRec *)h->pool)->smap) race_note(h->pool, addr, end);
@@ -391,9 +415,11 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
             if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+            if (ok) note_pool_fence(ph);
         }
     }
     if (ok && !r->used) plat_xchg32(&r->used, 1);
+    if (ok) note_pool_fence(r);
     if (!r)
         for (int i = 0; i < GONE_N; i++)
             if (addr >= gone[i].lo && addr < gone[i].hi) {

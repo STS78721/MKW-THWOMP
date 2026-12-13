@@ -544,6 +544,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     int recorded = vk_exec_record(s->cb, handles, n, fence);
     if (ss) ss_ns[SS_WALK] += kern_now_ns() - q0;
     s = &slots[cur_slot];   // the last part (vk_sync_split)
+    if (recorded && vk_texture_small_dirty()) vk_texture_record_small_readbacks(s->cb, fence);
     rec_end();
     if (recorded) vk_ts_end(s->cb, fence);
     else vk_ts_drop();

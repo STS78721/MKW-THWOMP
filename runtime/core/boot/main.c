@@ -42,6 +42,7 @@
 #include "platform/platform.h"
 #include "sha256.h"
 #include "ui/launcher/launcher.h"
+#include "vk.h"
 
 #define MAX_MODULES 16
 
@@ -479,7 +480,7 @@ static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR|FILE.nup|FILE.nx] [--nup FILE] [--profile DIR] [--launcher | --play | --selftest | --probe-loader | "
                     "--probe-cfg | --probe-kernel | --probe-audio | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-vkmem | "
-                    "--probe-vkexec | --probe-astc | --probe-framegen | --probe-merge | --probe-texpre | --texpre | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-astc | --probe-framegen | --probe-merge | --probe-texpre | --texpre | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
 
@@ -666,6 +667,7 @@ int main(int argc, char **argv) {
 
     if (!strcmp(mode, "--probe-texpre")) return probe_texpre();
     if (!strcmp(mode, "--texpre")) return vk_texpre_encode();
+    if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_spirv();
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
     return usage(argv[0]);
 }

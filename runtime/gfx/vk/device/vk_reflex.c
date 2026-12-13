@@ -53,8 +53,22 @@ static int wanted_mode(void) {
 
 // ---- through Streamline (DLSS frame generation loaded)
 static int sl_mode = -1;
+static volatile uint64_t sl_sleep_sum, sl_sleep_max, sl_sleep_n;
+
+static int mfg_sleep_enabled(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = cfg_get("MKW_REFLEX_MFG_SLEEP");
+        // Streamline's sl.reflex coordinates directly with sl.dlss_g on the game thread (~5 ms vs ~25 ms
+        // start-to-present latency), so keep sleep enabled by default and allow MKW_REFLEX_MFG_SLEEP=0 opt-out.
+        mode = !(e && *e && strcmp(e, "0") == 0);
+    }
+    return mode;
+}
+
 static void sl_frame_start(uint64_t id) {
     static unsigned seen = ~0u;
+    static int logged_mfg_pace;
     unsigned v = cfg_version();
     if (v != seen || sl_mode < 0) {
         seen = v;
@@ -65,9 +79,26 @@ static void sl_frame_start(uint64_t id) {
         }
     }
     __atomic_store_n(&R.sim_id, id, __ATOMIC_RELAXED);   // vk_reflex_input's frame
-    uint64_t p0 = perf_begin();
-    sl_shim_reflex_sleep((uint32_t)id);
-    perf_end(PERF_PACE, p0);
+    // Under 3x+ MFG (dlssg >= 3), the NVN 60 Hz pacer already paced the game thread right before gfx_frame_start;
+    // running slReflexSleep on top of it can add 7-16 ms double-pacing stalls. Skip sleep on 3x+ MFG unless
+    // MKW_REFLEX_MFG_SLEEP=1, while keeping Reflex mode + all PCL markers active for DLSS-G.
+    int skip_sleep = vk_dlssg_frames() >= 2 && !mfg_sleep_enabled();
+    if (skip_sleep) {
+        if (!logged_mfg_pace) {
+            logged_mfg_pace = 1;
+            rt_log("reflex: 3x+ MFG active — Streamline Reflex mode & PCL markers on, double-sleep paced off (MKW_REFLEX_MFG_SLEEP=1 to re-enable)");
+        }
+    } else {
+        uint64_t p0 = perf_begin();
+        uint64_t t0 = kern_now_ns();
+        sl_shim_reflex_sleep((uint32_t)id);
+        uint64_t dt = kern_now_ns() - t0;
+        perf_end(PERF_PACE, p0);
+        __atomic_fetch_add(&sl_sleep_sum, dt, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&sl_sleep_n, 1, __ATOMIC_RELAXED);
+        uint64_t cur = __atomic_load_n(&sl_sleep_max, __ATOMIC_RELAXED);
+        while (dt > cur && !__atomic_compare_exchange_n(&sl_sleep_max, &cur, dt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
     note_start(id);
     sl_shim_pcl_marker(SL_PCL_SIM_START, (uint32_t)id);
 }
@@ -200,9 +231,19 @@ void vk_reflex_shown(uint64_t id) {
     uint64_t d = now - t0;
     sum += d, n++, worst = d > worst ? d : worst;
     if (n == 600) {
-        rt_log("reflex: start to present %.2f ms average, %.2f ms worst over 600 frames (Reflex %s)", sum / 6e8,
-               worst / 1e6, vk_dlssg_reflex() ? (sl_mode == 2 ? "boost, Streamline" : sl_mode == 1 ? "on, Streamline" : "off")
-                                              : R.mode == 2 ? "boost" : R.mode == 1 ? "on" : "off");
+        uint64_t ssum = __atomic_exchange_n(&sl_sleep_sum, 0, __ATOMIC_RELAXED);
+        uint64_t smax = __atomic_exchange_n(&sl_sleep_max, 0, __ATOMIC_RELAXED);
+        uint64_t sn = __atomic_exchange_n(&sl_sleep_n, 0, __ATOMIC_RELAXED);
+        if (sn)
+            rt_log("reflex: start to present %.2f ms average, %.2f ms worst over 600 frames (Reflex %s; sleep %.2f ms avg, %.2f ms max)",
+                   sum / 6e8, worst / 1e6,
+                   vk_dlssg_reflex() ? (sl_mode == 2 ? "boost, Streamline" : sl_mode == 1 ? "on, Streamline" : "off")
+                                     : R.mode == 2 ? "boost" : R.mode == 1 ? "on" : "off",
+                   (double)ssum / (double)sn / 1e6, smax / 1e6);
+        else
+            rt_log("reflex: start to present %.2f ms average, %.2f ms worst over 600 frames (Reflex %s)", sum / 6e8,
+                   worst / 1e6, vk_dlssg_reflex() ? (sl_mode == 2 ? "boost, Streamline" : sl_mode == 1 ? "on, Streamline" : "off")
+                                                  : R.mode == 2 ? "boost" : R.mode == 1 ? "on" : "off");
         sum = n = worst = 0;
     }
 }

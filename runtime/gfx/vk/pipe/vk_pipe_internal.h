@@ -205,6 +205,19 @@ typedef struct {
 } KeyFile;
 extern KeyFile K;
 
+// Companion key file (pipeline-extra-keys.bin): persists Mesh (Task+Mesh+FS) and Compute pipelines without altering
+// pipeline-keys.bin's format or wiping existing players' cached keys.
+enum { XKEY_MESH = 1, XKEY_COMPUTE = 2 };
+enum { XKEY_FLAG_HAS_FS = 1u << 0, XKEY_FLAG_HAS_MESH = 1u << 1, XKEY_FLAG_CS_OF_MESH = 1u << 8,
+       XKEY_FLAG_CS_TABLE = 1u << 9 };
+typedef struct {
+    uint32_t kind;                     // XKEY_MESH or XKEY_COMPUTE
+    uint32_t flags;                    // XKEY_MESH: HAS_FS/HAS_MESH; XKEY_COMPUTE: first_store | CS_OF_MESH | CS_TABLE
+    uint8_t s0[32], s1[32], s2[32];    // XKEY_MESH: vs, mesh, fs; XKEY_COMPUTE: cs in s0, cs_table[5] in s1[0..4]
+    VkPipeState s;                     // XKEY_MESH only (shader pointers zeroed)
+} XKeyRec;
+extern volatile uint32_t xkeys_pend_n;
+
 uint64_t pipe_fnv(uint64_t h, const void *p, size_t n);
 uint64_t key_hash(const void *k, size_t n);
 void pipe_test_stall(const GfxShader *vs, const GfxShader *fs);   // MKW_PIPE_STALL (vk_pipeline.c)
@@ -248,6 +261,8 @@ double ms_since(uint64_t t0);
 VkPipelineLayout half_layout(Layout *l, int h);
 Lib *lib_find(uint64_t h, const void *key, uint32_t size);
 Lib *lib_new(uint64_t h, const void *key, uint32_t size);
+VkPipeline lib_create_in(int kind, const VkPipeState *s, const GKey *k, VkPipelineLayout lay, const void *key,
+                         VkPipelineCache cache);
 VkPipeline lib_build(Lib *b, int kind, const VkPipeState *s, const GKey *k, Layout *l);
 void lib_steal(Lib *b);
 LibJob *lib_take(Lib *b);
