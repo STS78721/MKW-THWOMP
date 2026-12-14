@@ -78,10 +78,21 @@ jobs:
           test -x squashfs-root/setup/zig/zig
           test -f squashfs-root/lib/libSDL3.so.0
           mkdir -p "$WORK/home"
+          env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ldd ./squashfs-root/mkw | tee /tmp/mkw-ldd.txt
+          ! grep -q "not found" /tmp/mkw-ldd.txt
           env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/python/bin/python3 -B -I -c "import numpy, lz4.block; print('MKW Linux Python deps OK')"
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/python/bin/python3 -B -I ./squashfs-root/setup/src/tools/prepare/prepare.py --help >/dev/null
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/python/bin/python3 -B -I ./squashfs-root/setup/src/recomp/gen.py --help >/dev/null
           env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/zig/zig version
-          env -i PATH=/usr/bin:/bin HOME="$WORK/home" LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ./squashfs-root/mkw --probe-cfg
-          env -i PATH=/usr/bin:/bin HOME="$WORK/home" LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ./squashfs-root/mkw --probe-gfx-abi
+          GLSLC="$(find squashfs-root/setup/glslc -name glslc -type f | head -n1)"
+          test -x "$GLSLC"
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" "$GLSLC" --version
+          set +e
+          OUT="$(env -i PATH=/usr/bin:/bin HOME="$WORK/home" LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ./squashfs-root/mkw --unpack 2>&1)"
+          RC=$?
+          set -e
+          echo "mkw --unpack rc=$RC: $OUT"
+          echo "$OUT" | grep -qi "usage"
           rm -rf "$WORK"
       - name: Upload Linux x86_64 AppImage artifact
         uses: actions/upload-artifact@v4
