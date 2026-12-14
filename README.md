@@ -4,11 +4,11 @@
 
 # 🏁 MKW-THWOMP
 
-### Mario Kart World, running natively on Windows PC
+### Mario Kart World, running natively on Windows, Linux & Steam Deck
 
 *A static recompilation of the Nintendo Switch 2 game, not an emulator.*
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#-requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20%7C%20Steam%20Deck-0078D6?style=for-the-badge&logo=linux&logoColor=white)](#-requirements)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-under-the-hood)
 [![Game version](https://img.shields.io/badge/game-1.0.0%20%7C%201.8.0%20%7C%201.9.0-E60012?style=for-the-badge)](#-quick-start)
 [![Release](https://img.shields.io/badge/release-0.3.5-E60012?style=for-the-badge)](https://github.com/STS78721/MKW-THWOMP/releases/tag/0.3.5)
@@ -78,11 +78,10 @@ buttons and keys. Local multiplayer, LAN play, mods and 20 menu languages.
 
 ## 🚀 Quick start
 
-### Option A — Prebuilt Windows Release (Recommended)
+### Option A — Prebuilt Windows & Linux / Steam Deck Releases (Recommended)
 
-1. Download **`SteelTemple-MKW-THWOMP-0.3.5-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.5-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest).
-2. Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (all 11,600+ shaders + 26 AMD/compute-mesh `.cs.spv` variants compile offline in ~6.5 seconds with the bundled Rust compiler).
-3. Click **Play**! Existing installs (`0.3.4`, `0.3.3`, `0.3.2`, `0.3.1`, `0.3.0`, and earlier) upgrade in-place via the built-in launcher updater or `SteelTemple-MKW-THWOMP-0.3.5-Update.zip` without recompiling `mkwgame.dll` when staying on the same game dump (`mkwgame.id` unchanged).
+- **Windows:** Download **`SteelTemple-MKW-THWOMP-0.3.5-Full-Setup-Wizard.exe`** (native MSVC installer) or **`SteelTemple-MKW-THWOMP-0.3.5-Portable-StandAlone.zip`** from the [Releases page](https://github.com/STS78721/MKW-THWOMP/releases/latest). Run `mkw.exe`, open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) `exefs`+`romfs` folder or `.nup` dump, and click **Set up** (existing installs upgrade in-place via `Update.zip` without recompiling `mkwgame.dll` when staying on the same game dump).
+- **Linux & Steam Deck:** Download **`SteelTemple-MKW-THWOMP-0.3.5-x86_64.AppImage`** (built against Steam Runtime 3 Sniper, glibc 2.31), mark it executable (`chmod +x SteelTemple-MKW-THWOMP-0.3.5-x86_64.AppImage`), and launch it directly (Desktop Mode or added as a Non-Steam Game in SteamOS Gaming Mode).
 
 ### Option B — Build from Source (Windows)
 
@@ -102,7 +101,7 @@ setup\python\python.exe -I setup\src\tools\prepare\prepare.py --source D:\path\t
 
 | | Minimum | Recommended |
 |---|---|---|
-| OS | Windows 10 64-bit | Windows 11 |
+| OS | Windows 10 64-bit / Linux x86-64 (glibc 2.31+) | Windows 11 / SteamOS (Steam Deck) or modern Linux |
 | CPU | x86-64 with SSE4.2 (`x86-64-v2`; older Core / Xeon / FX supported) | 8 cores or more with AVX2 (`x86-64-v3`, auto-enabled) |
 | GPU | Vulkan 1.3, 8 GB VRAM | Vulkan 1.4-capable NVIDIA RTX 40/50 or AMD RX 7000/9000, 12 GB VRAM or more |
 | RAM | 16 GB | 32 GB |
