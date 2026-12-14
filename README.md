@@ -149,7 +149,7 @@ At the root: `pyproject.toml` and `uv.lock` (the Python environment of the tools
 
 ## 🙏 Credits & licence
 
-MKW-THWOMP builds on **[mkw-recomp](https://github.com/adriadam10/mkw-recomp)** (MIT), with third-party credits in [docs/research.md](docs/research.md#sources) including totk-pc-recomp, SavageWindRecomp, smo-recomp, nvsass-disassembler, DocumentSASS, Dear ImGui, SDL3, and Opus.
+Part of the SteelTemple recomp family alongside **[SkywardTears](https://github.com/STS78721/SkywardTears)**, **[WildWinds](https://github.com/STS78721/WildWinds)**, **[YATMB](https://github.com/STS78721/YATMB)**, **[MTF-ShadowRacket](https://github.com/STS78721/MTF-ShadowRacket)**, **[SlowSeparation](https://github.com/STS78721/SlowSeparation)**, **[OOT-MASTERSWORD](https://github.com/STS78721/OOT-MASTERSWORD)**, **[dkb-BANANAS](https://github.com/STS78721/dkb-BANANAS)**, **[ORBIT](https://github.com/STS78721/ORBIT)**, **[SUNHOUND](https://github.com/STS78721/SUNHOUND)**, **[SMBWONDERBLOOM](https://github.com/STS78721/SMBWONDERBLOOM)**, **[BYEGUIDE](https://github.com/STS78721/BYEGUIDE)**, **[SteelTempleSanctum](https://github.com/STS78721/SteelTempleSanctum)**, and **[totk-pc-recomp-SteelTempleBuild](https://github.com/STS78721/totk-pc-recomp-SteelTempleBuild)**. Built on **[mkw-recomp](https://github.com/adriadam10/mkw-recomp)** (MIT), with third-party credits in [docs/research.md](docs/research.md#sources) including totk-pc-recomp, SavageWindRecomp, smo-recomp, nvsass-disassembler, DocumentSASS, Dear ImGui, SDL3, and Opus.
 
 This project is licensed under the **MIT License** (see [`LICENSE`](LICENSE)). Code taken from other projects keeps its own licence in the `LICENSE.*` files next to it.
 
