@@ -1,0 +1,103 @@
+name: Release Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 0.3.5)"
+        required: true
+        default: "0.3.5"
+      attach_release:
+        description: "Existing GitHub Release tag to attach the AppImage(s) to (e.g. 0.3.5)"
+        required: false
+        default: "0.3.5"
+
+permissions:
+  contents: write
+
+env:
+  VMA_URL: https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
+  VMA_SHA256: 8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 90
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git ccache clang lld llvm ninja make cmake pkgconf expat binutils uv python file github-cli
+      - uses: actions/checkout@v5
+      - name: Configure ccache
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-linux-rel-${{ github.sha }}
+          restore-keys: ccache-linux-rel-
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: VMA header
+        run: |
+          mkdir -p scratchpad/vma
+          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c -
+      - uses: actions/cache@v4
+        with:
+          path: build/sysroot
+          key: sysroot-${{ hashFiles('tools/build/sysroot.py') }}
+      - name: Steam Runtime 3 Sniper sysroot (glibc 2.31)
+        run: uv run tools/build/sysroot.py
+      - name: Build runtime and launcher (glibc 2.31)
+        run: uv run tools/build/build.py --dist --runtime-only --sysroot build/sysroot
+      - name: Stage Linux setup tools
+        run: uv run tools/build/dist.py --target linux
+      - name: Pack x86_64 AppImage
+        run: |
+          VER="${{ inputs.version }}"
+          uv run tools/build/release.py --target linux --version "$VER"
+          SRC="build/release/mkw-recomp-${VER}-x86_64.AppImage"
+          DST="build/release/SteelTemple-MKW-THWOMP-${VER}-x86_64.AppImage"
+          mv "$SRC" "$DST"
+          chmod +x "$DST"
+          (cd build/release && sha256sum "$(basename "$DST")" > "$(basename "$DST").sha256")
+          ls -lh build/release/
+      - name: Clean-room AppImage extraction & runtime smoke gate
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.version }}"
+          WORK="$(mktemp -d /tmp/mkw-clean-XXXXXX)"
+          cp "build/release/SteelTemple-MKW-THWOMP-${VER}-x86_64.AppImage" \
+             "build/release/SteelTemple-MKW-THWOMP-${VER}-x86_64.AppImage.sha256" "$WORK/"
+          cd "$WORK"
+          sha256sum -c "SteelTemple-MKW-THWOMP-${VER}-x86_64.AppImage.sha256"
+          "./SteelTemple-MKW-THWOMP-${VER}-x86_64.AppImage" --appimage-extract
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/mkw
+          test -x squashfs-root/setup/python/bin/python3
+          test -x squashfs-root/setup/zig/zig
+          test -f squashfs-root/lib/libSDL3.so.0
+          mkdir -p "$WORK/home"
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/python/bin/python3 -B -I -c "import numpy, lz4.block; print('MKW Linux Python deps OK')"
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" ./squashfs-root/setup/zig/zig version
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ./squashfs-root/mkw --probe-cfg
+          env -i PATH=/usr/bin:/bin HOME="$WORK/home" LD_LIBRARY_PATH="$WORK/squashfs-root/lib" ./squashfs-root/mkw --probe-gfx-abi
+          rm -rf "$WORK"
+      - name: Upload Linux x86_64 AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SteelTemple-MKW-THWOMP-Linux-x86_64-AppImage
+          path: |
+            build/release/SteelTemple-MKW-THWOMP-*-x86_64.AppImage
+            build/release/SteelTemple-MKW-THWOMP-*-x86_64.AppImage.sha256
+          if-no-files-found: error
+      - name: Attach Linux x86_64 AppImage to GitHub Release
+        if: inputs.attach_release != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.attach_release }}"
+          gh release upload "$TAG" \
+            build/release/SteelTemple-MKW-THWOMP-*-x86_64.AppImage \
+            build/release/SteelTemple-MKW-THWOMP-*-x86_64.AppImage.sha256 \
+            --clobber
