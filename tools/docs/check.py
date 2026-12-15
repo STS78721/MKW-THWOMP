@@ -72,6 +72,9 @@ def check_folders(children: dict[str, set[str]]) -> list[str]:
     for folder, names in sorted(children.items()):
         if not folder:  # root README.md is player-facing and omits internal/contributor files
             continue
+        p = PurePosixPath(folder)
+        if p.parts[:2] == ("runtime", "third_party") and len(p.parts) >= 3:
+            continue  # vendored third-party SDK subtrees carry upstream layouts/READMEs
         if "README.md" not in names:
             if not exempt(folder, children):
                 errors.append(f"{folder or '.'}/: no README.md")
