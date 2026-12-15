@@ -6,7 +6,44 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 
 ## Unreleased
 
-(empty — next work after 0.3.5)
+(empty — next work after 0.4.0)
+
+## MKW-THWOMP 0.4.0 — All-Vendor Upscaling, Frame Generation, Low Latency & Single-File Shader Pack
+
+Major graphics, latency, display-safety, and storage upgrade bringing the complete multi-vendor upscaling, frame generation, low-latency, and single-file shader-pack stack to *Mario Kart World* PC while preserving 100% `mkwgame.id` (`0b58f80e2b894c32`) ABI compatibility for instant in-place upgrades.
+
+### Highlights
+
+- **Single-File `shader-cache.pack` (`TKSPACK1`) Storage & Prewarm:**
+  - All 23,236 compiled SPIR-V shaders now pack automatically into a single zero-seek `spirv/shader-cache.pack` (`408.9 MiB`) during setup in both bundled native Rust `st-recomp.exe` and the Python fallback (`tools/prepare/shaderstep.py`), eliminating tens of thousands of loose `.spv` files and accelerating cold startup and `--warm-shaders` (`11,605` shaders warmed in `24.7 s`, `0` failed).
+- **Full All-Vendor Upscaling & Unified 6-Preset Resolution Hooks:**
+  - Adds **AMD FidelityFX FSR 4.1.2 ML / INT8 Lite & FSR 3.1.6** (FidelityFX SDK 2.4.0, linear LDR `cm=0`, Windows + Linux/Steam Deck `ffx-vk-linux`), **Intel XeSS 2 / 3** (`libxess.dll`), **NVIDIA Image Scaling (`NIS`)**, and **MAKO Spatial Scaler** alongside **NVIDIA DLSS 4/4.5** (`CNN / Transformer K / Transformer 2 M/L`), **AMD FSR 1.0** (default), **Bilinear**, and **Native Off**.
+  - All 4 temporal upscalers share the unified 6-preset render-scaling table (**Native/DLAA 100%**, **Ultra Quality ~77%**, **Quality 67%**, **Balanced ~59%**, **Performance 50%**, **Ultra Performance 33%**) driven by MKW's Tier-1 native engine depth, camera/object motion vectors, jitter, and pre-HUD colour separation, with fixed NGX `ultra_quality -> eMaxQuality` mapping (`2944×1656 -> 3840×2160`).
+- **Full All-Vendor Frame Generation & Cross-Vendor Pairing:**
+  - Adds **AMD Native Vulkan FSR Frame Generation** (`2×`, FSR 4.0.2 ML / 3.1.6 FG via native Vulkan swapchain `ffx_api_framegeneration_vk.h`) fed MKW's Tier-1 native engine MVs, Reverse-Z depth, and upscaled `HUDLessColor`.
+  - Adds **Intel XeSS Frame Generation / MFG** (`2×–4×` via zero-link-dependency Vulkan->DX12 interop bridge + **Intel XeLL v1.3.2**) fed MKW's Tier-1 native engine MVs and real depth.
+  - Unlocks **NVIDIA Streamline DLSS-G (`2×–6×`)** for cross-vendor Super Resolution pairing (e.g., **AMD FSR 4 + NVIDIA DLSS-G** or spatial SR + DLSS-G) via `sl_shim_tag_fg_standalone`, with independent FG discontinuity tracking (`fg_eval_frame`) so spatial/bypassed SR never resets FG history.
+  - Keeps built-in **THWOMP Compute Optical-Flow FG (`2×–4×`)** available on all Vulkan GPUs with zero external DLLs.
+- **All-Vendor Low Latency, BYO-DLL DLSS 5 NR & Experimental Frame Warp:**
+  - Adds **AMD Anti-Lag 2** (`VK_AMD_anti_lag`), **Intel XeLL** (`libxell.dll`), and **NVIDIA Reflex** with Notebook §8.4.4 `needs_vrr_cap`-gated VRR ceiling protection (`frameLimitUs = 0` under `FIFO` when `60 × 2 <= 120 Hz` so `120 Hz` displays lock cleanly at `60/120 fps` with zero `58 fps` cap or `58/60 Hz` OLED beat spikes, while capping `3×+` MFG above display refresh).
+  - Adds opt-in **BYO-DLL NVIDIA DLSS 5 Neural Rendering** (`MKW_DLSS5`, bring your own `nvngx_dlssnr.dll`; off by default) and extends **Experimental Pure-Vulkan Frame Warp** (`MKW_FRAMEWARP=0` off by default; `0.083 ms` GPU/frame at 4K) to work across both temporal and spatial upscalers on all GPUs.
+- **Display Stability, Vulkan Validation & F1 Menu Polish:**
+  - Defaults presentation cleanly to tear-free **V-Sync (`fifo`)** (`mailbox` auto-promoted to `fifo` during DLSS-G), disables NGX SDR `useAutoExposure` to prevent OLED VRR brightness pumping, and adds **3-mode Fullscreen (`Windowed / Fullscreen / Borderless DWM-Safe`)** with automatic Windows 11 indirect/virtual-display (`IddCx`/`ParsecVDA`/`VDD`) protection.
+  - Fixed Streamline duplicate-tag restore barrier mismatch (`VUID-VkImageMemoryBarrier-oldLayout-01197`) by tagging the reactive/bias mask once per `VkImage`, achieving **`0` Vulkan validation errors** across live DLSS rendering.
+  - Updated all 9 F1 Menu tabs and all 21 `i18n/` language catalogs with unified multi-vendor upscaler, frame generation, latency, and display controls, plus zero artificial vendor hiding.
+
+### Tested
+
+- **Host & hardware probes (`EXIT=0` on all):** `--selftest` (`245,520` functions, `0` failures), `--probe-cfg`, `--probe-vkexec` (`0` validation errors, `0` VMA leaks), `--probe-astc` (`566,712` blocks / `30.27M` texels bit-exact), `--warm-shaders` (`23,236` pack entries, `11,605` shaders warmed, `0` failed, `24.7 s`).
+- **4K Live Verification Matrix (`RTX 5070 Ti`, `3840×2160`, `fifo`):** Native `2160/1440/1080`, `DLSS Transformer 2` (`Ultra Quality 2944×1656`, `Quality 2560×1440`, `Performance 1920×1080`), `AMD FSR 4.1.2 Lite` & `FSR 3.1.6` (`cm=0` exact gamma), `Intel XeSS 2.0.2`, `FSR 1.0`, `NIS`, `MAKO`, `DLSS + DLSS-G 2×` (locked `60/120 fps` on `120 Hz` FO48U OLED), **Cross-Vendor `AMD FSR 4 + NVIDIA DLSS-G 2×`**, **`AMD FSR 4 + AMD Native Vulkan FSR-FG v3.1.6`** (`1789/900 = 1.99×`, `60/122 fps`, `tier1=722`, `errors=0`), **`Intel XeSS 2.0.2 + Intel XeSS-FG v1.3.1 + XeLL v1.3.2`** (`597/600`, `60/120 fps`, `xellSleep 600/600 err=0`), Experimental Frame Warp (`0.083 ms` on DLSS & FSR 1.0), and `MKW_VK_VALIDATION=1` (**`0` Vulkan validation errors** across 470+ live DLSS frames).
+- **Universal `x86-64-v2` ABI audit & CI checks:** `0` unguarded AVX/AVX2/BMI instructions across all compiled runtime objects; `cfg_rows.py`, `docs/check.py`, `ruff`, and full `pytest` suite passing.
+
+### Install & Update
+
+- **From `0.3.5` or earlier:** Open the start screen (or run `mkw.exe --launcher`) to install **`0.4.0`** automatically, or extract `SteelTemple-MKW-THWOMP-0.4.0-Update.zip` over your game folder — your saves (`profile/`), settings (`mkw.ini`), `mkwgame.dll`, and `spirv/` stay intact and compatible.
+- **New Install (Windows):** Run `SteelTemple-MKW-THWOMP-0.4.0-Full-Setup-Wizard.exe` (no admin required), open **Game files**, select your legal *Mario Kart World* (`1.0.0`, `1.8.0`, or `1.9.0`) dump, press **Set up**, and click **Play**.
+- **Portable (Windows):** Extract `SteelTemple-MKW-THWOMP-0.4.0-Portable-StandAlone.zip` anywhere and launch `mkw.exe`.
+- **Linux & Steam Deck:** Download `SteelTemple-MKW-THWOMP-0.4.0-x86_64.AppImage`, run `chmod +x SteelTemple-MKW-THWOMP-0.4.0-x86_64.AppImage`, and launch directly.
 
 ## MKW-THWOMP 0.3.5 — Frame-Time Overhaul & Special Cup Crash Fix
 

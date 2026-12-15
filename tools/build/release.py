@@ -26,7 +26,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dist import WIN_DLLS, fetch  # noqa: E402
+from dist import DLSS_DLLS, FSR_DLLS, WIN_DLLS, XESS_DLLS, fetch  # noqa: E402
 import sysroot  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -160,7 +160,9 @@ def _glibc_versions(text: str) -> list[str]:
 
 def windows(dist: Path, version: str) -> Path:
     out = OUT / f"mkw-recomp-{version}-windows-x64.zip"
-    files = [dist / "mkw.exe", *(dist / d for d in WIN_DLLS), *sorted((dist / "setup").rglob("*"))]
+    opt_dlls = [dist / d for d in (*DLSS_DLLS, *FSR_DLLS, *XESS_DLLS) if (dist / d).is_file()]
+    opt_lics = sorted((dist / "licenses").rglob("*")) if (dist / "licenses").is_dir() else []
+    files = [dist / "mkw.exe", *(dist / d for d in WIN_DLLS), *opt_dlls, *opt_lics, *sorted((dist / "setup").rglob("*"))]
     check_no_game(dist / "setup")
     top = Path("mkw-recomp")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:

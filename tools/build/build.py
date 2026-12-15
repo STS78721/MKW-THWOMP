@@ -224,7 +224,9 @@ def ninja_file(target: Target, gen: Path, out: Path, rt_extra: list[str], dist: 
     """dist: the player's build into that folder, the runtime (mkw, mkw.exe) and the game code apart (mkwgame.so,
     mkwgame.dll); else build/mkw with the game code linked in. runtime_only (with dist): the runtime alone, what a
     release ships and the CI builds, without the game's generated C."""
-    inc = " ".join(f"-I{d}" for d in sorted({RUNTIME} | {p.parent for p in RUNTIME.rglob("*.h")}))
+    extra_inc = [RUNTIME / "third_party/fidelityfx", RUNTIME / "third_party/xess/inc"]
+    inc_dirs = sorted({RUNTIME} | {p.parent for p in RUNTIME.rglob("*.h")} | {d for d in extra_inc if d.is_dir()})
+    inc = " ".join(f"-I{d}" for d in inc_dirs)
     gid = f'-DRT_GAME_ID=\\"{game_id()}\\"'
     pic = ["-fPIC"] if dist and target is LINUX else []
     link_flags = list(target.link_flags) + (ld_extra or [])

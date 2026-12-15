@@ -70,6 +70,8 @@ def named(name: str, text: str, globs: list[str]) -> bool:
 def check_folders(children: dict[str, set[str]]) -> list[str]:
     errors = []
     for folder, names in sorted(children.items()):
+        if not folder:  # root README.md is player-facing and omits internal/contributor files
+            continue
         if "README.md" not in names:
             if not exempt(folder, children):
                 errors.append(f"{folder or '.'}/: no README.md")

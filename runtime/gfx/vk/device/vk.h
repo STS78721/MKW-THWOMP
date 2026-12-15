@@ -26,6 +26,14 @@ typedef struct VkCtx {
     VkQueue gfx_queue;                      // graphics + present
     VkQueue xfer_queue;                     // equals gfx_queue when xfer_shared
     int xfer_shared;                        // 1: no separate queue; serialise with gfx_queue
+    VkQueue present_queue;                  // optional dedicated present queue (AMD FSR-FG)
+    uint32_t present_family;
+    VkQueue compute_queue;                  // optional dedicated async compute queue (AMD FSR-FG)
+    uint32_t compute_family;
+    VkQueue acquire_queue;                  // optional dedicated image acquire queue (AMD FSR-FG)
+    uint32_t acquire_family;
+    uint8_t device_luid[8];                 // Windows adapter LUID for Intel XeSS-FG / DX12 interop
+    int device_luid_valid;
     VmaAllocator vma;
     VkSemaphore timeline;                   // one timeline semaphore; values are issued by vk_sync.c
     VkDebugUtilsMessengerEXT messenger;
@@ -49,6 +57,9 @@ typedef struct VkCtx {
         has_colorspace,                     // VK_EXT_swapchain_colorspace (instance): HDR10 swapchains (gfx_hdr.c)
         has_hdr_metadata,                   // VK_EXT_hdr_metadata: the HDR10 swapchain's mastering metadata
         has_low_latency,                    // THWOMP: VK_NV_low_latency2 + VK_KHR_present_id (presentId): Reflex
+        has_anti_lag,                       // AMD Anti-Lag 2 (VK_AMD_anti_lag)
+        has_ext_mem_win32,                  // VK_KHR_external_memory_win32 (Intel XeSS-FG DX12 interop)
+        has_ext_sem_win32,                  // VK_KHR_external_semaphore_win32 (Intel XeSS-FG DX12 interop)
         has_maintenance5,                   // Vulkan 1.4 core: maintenance5 (inline VkShaderModuleCreateInfo)
         has_maintenance6,                   // Vulkan 1.4 core: maintenance6
         has_host_image_copy,                // Vulkan 1.4 core: hostImageCopy (direct CPU->VRAM tiled uploads & host transitions)
@@ -103,9 +114,9 @@ void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, in
 // vk_present_image split in two: vk_present_blit submits the blit and leaves the present waiting, vk_present_flip
 // queues it. The next blit or a swapchain rebuild queues a waiting present first.
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
-// FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the dw x dh
-// rectangle at {dx, dy} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing
-// recorded (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
+// Spatial compute scalers on the present (vk_fsr.c): records AMD FSR 1 (EASU + RCAS), NVIDIA NIS, or MAKO Spatial
+// Scaler of src's crop rectangle {x, y, w, h} into the dw x dh rectangle at {dx, dy} of dst (TRANSFER_DST).
+// Returns 0 (nothing recorded -> blit), 2 (AMD FSR 1), 3 (NVIDIA NIS), or 4 (MAKO Spatial Scaler).
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, int dx, int dy, uint32_t dw, uint32_t dh);
 void vk_fsr_release(void);   // before the device goes away
@@ -126,6 +137,7 @@ void vk_present_flip_id(uint64_t id);
 // THWOMP: NVIDIA Reflex (vk_reflex.c, MKW_REFLEX=off|on|boost) through VK_NV_low_latency2. id: the game frame's
 // present count, the same on the game thread, the replay thread and the present thread.
 int vk_reflex_supported(void);                 // the driver has it (an NVIDIA GPU): the menu shows the row
+int vk_antilag2_supported(void);               // VK_AMD_anti_lag available on this GPU
 int vk_reflex_on(void);                        // on or boost now
 void vk_reflex_swapchain(VkSwapchainKHR sc);   // made (latency mode), or VK_NULL_HANDLE before it goes
 void vk_reflex_frame_start(uint64_t id);       // game thread: the sleep, then SIMULATION_START
@@ -155,10 +167,12 @@ int vk_mv_frame_inputs(VkCommandBuffer cb, unsigned slot, const int crop[4], VkM
 void vk_mv_set_pictures(VkImageView cur, VkImageView prev);   // the bias hint's pictures (DLSS's inputs), NULL: the HUD-less
 void vk_mv_set_jitter(int on);
 void vk_mv_jitter_px(uint64_t frame, float *x, float *y);
-// THWOMP DLSS super resolution (vk_dlss.c, MKW_UPSCALER=dlss): Streamline before and after the device, its swapchain
-// proxies (NULL: call Vulkan), and the upscaled picture with the HUD at out_w x out_h (RGBA8, GENERAL) or VK_NULL_HANDLE.
+// THWOMP temporal super resolution & coordinator (vk_dlss.c: DLSS, FSR 4/3.1, XeSS 2, DLSS 5 NR, Frame Warp, FG tags)
 int vk_dlss_wanted(void);
 int vk_dlss_active(void);
+int vk_dlss_interposing(void);
+int vk_upscaler_temporal_active(void);
+void vk_present_set_frame(uint64_t frame);
 // queues: Streamline's own, to make in the graphics family after the host's queue
 void vk_dlss_pre_instance(const VkExtensionProperties *avail, uint32_t n_avail, const char **ext, uint32_t *n_ext,
                           uint32_t cap);
@@ -168,6 +182,7 @@ void vk_dlss_abort_pre_device(void);
 void vk_dlss_post_device(VkInstance inst, VkPhysicalDevice phys, VkDevice dev, uint32_t gfx_family,
                          uint32_t gfx_queue_count);
 void vk_dlss_shutdown(VkCtx *c);
+void vk_dlss_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after);
 PFN_vkVoidFunction vk_dlss_proc(const char *name);
 PFN_vkVoidFunction vk_dlss_instance_proc(VkInstance inst, const char *name);   // with DLSS-G: the surface calls
 void vk_wait_device_idle(VkDevice dev);   // routes vkDeviceWaitIdle through Streamline's proxy when active

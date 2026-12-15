@@ -19,7 +19,7 @@ typedef struct {
 typedef struct {
     uint32_t frame_index;
     int reset, ortho;
-    int mode;    // 0 DLAA, 1 quality, 2 balanced, 3 performance, 4 ultra performance
+    int mode;    // 0 DLAA, 1 quality, 2 balanced, 3 performance, 4 ultra performance, 5 ultra quality
     int model;   // 0 CNN (preset F), 1 transformer (K), 2 transformer 2nd gen (M; L for ultra performance)
     uint32_t in_w, in_h, out_w, out_h;
     SlShimImage depth, mvec, color_in, color_out, bias, hudless, ui;   // bias: R16F; hudless+ui: RGBA8_UNORM out size
@@ -50,8 +50,11 @@ PFN_vkVoidFunction sl_shim_device_proc(VkDevice dev, const char *name);   // the
 PFN_vkVoidFunction sl_shim_instance_proc(VkInstance inst, const char *name);
 int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f);
 int sl_shim_tag_fg(VkCommandBuffer cb, const SlShimFrame *f);   // tags post-compose HUD-less + UI buffers for DLSS-G
+// Cross-vendor SR + DLSS-G: sets Streamline constants and tags depth, mvec, hudless, ui & backbuffer without DLSS SR.
+int sl_shim_tag_fg_standalone(VkCommandBuffer cb, const SlShimFrame *f);
 void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, uint32_t out_w, uint32_t out_h,
                            const int32_t *bb_rect);
+void sl_shim_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after);
 void sl_shim_shutdown(void);
 
 // DLSS frame generation (sl.dlss_g). frames: generated per game frame (multiplier - 1), 0 off. Present thread.
@@ -68,8 +71,9 @@ int sl_shim_fg_inputs_take(VkSemaphore *sem, uint64_t *val);
 void sl_shim_fg_loaded(int on);   // before a swapchain is made: on, the next one goes through DLSS-G
 void sl_shim_fg_free(void);       // after turning it off for good: its memory back
 
-// Streamline's Reflex and PCL markers (DLSS-G needs them, not the driver's own Reflex): mode 0 off, 1 on, 2 boost
-int sl_shim_reflex_mode(int mode);
+// Streamline's Reflex and PCL markers (DLSS-G needs them, not the driver's own Reflex): mode 0 off, 1 on, 2 boost.
+// frame_limit_us > 0 applies NVIDIA's VRR-ceiling Reflex cap while DLSS-G is active (Notebook §8.4.4).
+int sl_shim_reflex_mode(int mode, uint32_t frame_limit_us);
 int sl_shim_reflex_sleep(uint32_t frame);
 int sl_shim_pcl_marker(int marker, uint32_t frame);   // sl::PCLMarker
 enum { SL_PCL_SIM_START = 0, SL_PCL_SIM_END = 1, SL_PCL_SUBMIT_START = 2, SL_PCL_SUBMIT_END = 3, SL_PCL_PRESENT_START = 4,

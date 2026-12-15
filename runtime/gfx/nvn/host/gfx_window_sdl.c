@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wctype.h>
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>   // VkWin32SurfaceCreateInfoKHR (THWOMP: the surface through Streamline)
 #endif
@@ -70,9 +71,11 @@ double gfx_window_sdl_density(void) { return __atomic_load_n(&g_density_milli, _
 
 SDL_Window *gfx_window_sdl(void) { return g_win; }
 
-// ---- settings: size and fullscreen
+// ---- settings: size and fullscreen (0 windowed, 1 fullscreen, 2 borderless DWM-safe)
 static char g_applied_size[32];
 static int g_applied_fs;
+static int g_fs_mode;
+static int g_last_fs_mode = 1;
 
 static void note_applied(void) {
     snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("MKW_WINDOW_SIZE"));
@@ -81,6 +84,92 @@ static void note_applied(void) {
 
 static int is_fullscreen(void) { return (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN) != 0; }
 
+void *wsys_hwnd(void) {
+#ifdef _WIN32
+    return g_win ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL) : NULL;
+#else
+    return NULL;
+#endif
+}
+
+#ifdef _WIN32
+static int wcs_contains_ci(const wchar_t *hay, const wchar_t *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = wcslen(needle);
+    for (const wchar_t *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && towlower(p[i]) == towlower(needle[i])) i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+// Detects indirect / virtual displays (ParsecVDA, IddCx, Virtual Display Driver, Spacedesk, etc.) where Windows 11
+// DirectFlip/MPO promotion on a cross-adapter fullscreen window triggers dwmcore.dll 0x889800d3 focus crash loops.
+static int monitor_is_virtual_idd(HMONITOR mon, wchar_t *desc_out, size_t desc_cap) {
+    static const wchar_t *const pats[] = {
+        L"parsec", L"iddcx", L"virtual display", L"indirect display", L"vdd",
+        L"sudomaker", L"iddsample", L"spacedesk", L"virtualdesktop", L"usbmmidd", L"mttvdd",
+    };
+    MONITORINFOEXW mi = {.cbSize = sizeof mi};
+    if (!mon || !GetMonitorInfoW(mon, (MONITORINFO *)&mi)) return 0;
+    DISPLAY_DEVICEW dd = {.cb = sizeof dd};
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+        if (wcscmp(dd.DeviceName, mi.szDevice) != 0) continue;
+        for (size_t k = 0; k < sizeof pats / sizeof *pats; k++) {
+            if (wcs_contains_ci(dd.DeviceString, pats[k]) || wcs_contains_ci(dd.DeviceID, pats[k])) {
+                if (desc_out && desc_cap) swprintf(desc_out, desc_cap, L"%ls", dd.DeviceString);
+                return 1;
+            }
+        }
+        DISPLAY_DEVICEW mon_dev = {.cb = sizeof mon_dev};
+        if (EnumDisplayDevicesW(dd.DeviceName, 0, &mon_dev, 0)) {
+            for (size_t k = 0; k < sizeof pats / sizeof *pats; k++) {
+                if (wcs_contains_ci(mon_dev.DeviceString, pats[k]) || wcs_contains_ci(mon_dev.DeviceID, pats[k])) {
+                    if (desc_out && desc_cap) swprintf(desc_out, desc_cap, L"%ls", mon_dev.DeviceString);
+                    return 1;
+                }
+            }
+        }
+        break;
+    }
+    return 0;
+}
+
+static int want_dwm_safe_borderless(HMONITOR mon, int fs_mode) {
+    if (fs_mode <= 0) return 0;
+    const char *e = cfg_value("MKW_DWM_SAFE_FULLSCREEN");
+    if (e && !strcmp(e, "1")) return 1;
+    if (fs_mode == 2) return 1;
+    if (e && !strcmp(e, "0")) return 0;
+    wchar_t vdesc[128] = {0};
+    if (monitor_is_virtual_idd(mon, vdesc, sizeof vdesc / sizeof *vdesc)) {
+        static int logged_idd;
+        if (!logged_idd) {
+            logged_idd = 1;
+            rt_log("gfx: indirect/virtual display detected (%ls); using DWM-safe borderless fullscreen to avoid "
+                   "dwmcore DirectFlip/MPO crashes (MKW_DWM_SAFE_FULLSCREEN=0 overrides)", vdesc);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// WS_EX_LAYERED with LWA_ALPHA=255 keeps client/swapchain dimensions pixel-exact while keeping the window in DWM
+// composition so dwmcore.dll never attempts cross-adapter DirectFlip/MPO promotion on virtual displays.
+static void apply_dwm_layered(HWND h, int layered) {
+    if (!h) return;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    int has = (ex & WS_EX_LAYERED) != 0;
+    if (layered && !has) {
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+    } else if (!layered && has) {
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+    }
+}
+#endif
+
 // The window's size in its units for w x h pixels.
 static void set_pixel_size(int w, int h) {
     float scale = SDL_GetWindowDisplayScale(g_win);
@@ -88,16 +177,47 @@ static void set_pixel_size(int w, int h) {
     SDL_SetWindowSize(g_win, (int)(w / scale + 0.5f), (int)(h / scale + 0.5f));
 }
 
-static void set_fullscreen(int on) {
+static void set_fullscreen(int mode) {
     input_cursor_suspend(1);
-    SDL_SetWindowFullscreen(g_win, on);   // the desktop's mode: borderless over the display
-    SDL_SyncWindow(g_win);
+#ifdef _WIN32
+    HWND h = (HWND)wsys_hwnd();
+    int dwm_safe = 0;
+    if (h) {
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY);
+        dwm_safe = mode > 0 ? want_dwm_safe_borderless(mon, mode) : 0;
+        // Apply WS_EX_LAYERED BEFORE entering borderless fullscreen so DWM never sees a transient promotable frame.
+        apply_dwm_layered(h, dwm_safe);
+    }
+#endif
+    int was_fs = is_fullscreen();
+    if ((mode > 0) != was_fs) {
+        SDL_SetWindowFullscreen(g_win, mode > 0);   // the desktop's mode: borderless over the display
+        SDL_SyncWindow(g_win);
+    } else if (mode > 0) {
+#ifdef _WIN32
+        if (h) {
+            SetWindowPos(h, NULL, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+#endif
+        gfx_window_mark_dirty();
+    }
+    g_fs_mode = mode > 0 ? mode : 0;
+    if (mode > 0) g_last_fs_mode = mode;
+#ifdef _WIN32
+    rt_log("gfx: display mode -> %s%s", mode == 2 ? "borderless" : mode == 1 ? "fullscreen" : "windowed",
+           dwm_safe ? " (DWM-safe)" : "");
+#endif
     input_cursor_suspend(0);
 }
 
 // Window thread: the window takes the size and fullscreen state of the settings when they changed. A window resized by
 // hand keeps its size when another setting changes.
 static void apply_settings(void) {
+    static char applied_dwm[16];
+    const char *dwm = cfg_value("MKW_DWM_SAFE_FULLSCREEN");
+    int dwm_changed = strcmp(dwm, applied_dwm) != 0;
+    snprintf(applied_dwm, sizeof applied_dwm, "%s", dwm);
     int size_changed = strcmp(cfg_value("MKW_WINDOW_SIZE"), g_applied_size) != 0, fs = gfx_cfg_fullscreen();
     int fs_changed = fs != g_applied_fs;
     note_applied();
@@ -106,9 +226,11 @@ static void apply_settings(void) {
         gfx_cfg_window_size(&w, &h);
         if (is_fullscreen()) SDL_SetWindowFullscreen(g_win, false);
         set_pixel_size(w, h);
-        if (is_fullscreen() || (fs && !fs_changed)) SDL_SetWindowFullscreen(g_win, true);
+        if (fs > 0 && !fs_changed) set_fullscreen(fs);
     }
-    if (fs_changed && fs != is_fullscreen()) set_fullscreen(fs);
+    if (fs_changed || (dwm_changed && fs > 0)) {
+        if (fs != g_fs_mode || (fs > 0) != is_fullscreen() || dwm_changed) set_fullscreen(fs);
+    }
 }
 
 void gfx_window_apply_settings(void) {
@@ -182,8 +304,9 @@ static void handle(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
         if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat) {
-            set_fullscreen(!is_fullscreen());
-            cfg_set("MKW_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
+            int next = is_fullscreen() ? 0 : (g_last_fs_mode == 2 ? 2 : 1);
+            set_fullscreen(next);
+            cfg_set("MKW_FULLSCREEN", next == 2 ? "2" : next == 1 ? "1" : "0");   // the menu shows it; the next start keeps it
             cfg_save();
             note_applied();
         }
@@ -305,8 +428,9 @@ static void open_window(void *arg) {
     note_applied();
     refresh_rate_update();
     if (background) rt_log("gfx: window opened in the background, not focusable (MKW_BACKGROUND_WINDOW)");
-    if (gfx_cfg_fullscreen() && !background) SDL_SetWindowFullscreen(g_win, true);
-    SDL_SyncWindow(g_win);
+    int fs = gfx_cfg_fullscreen();
+    if (fs > 0 && !background) set_fullscreen(fs);
+    else SDL_SyncWindow(g_win);
     input_sdl_window(g_win);
     open_ok = 1;
 }

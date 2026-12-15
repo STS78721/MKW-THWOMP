@@ -7,6 +7,7 @@ Why apart: prepare.py holds the order of the steps and their keys; this step dri
 import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -68,9 +69,9 @@ def shaders(exefs: Path, romfs: Path, game: Path, work: Path, glslc: str, jobs: 
     if tool is not None:
         out_dir = game / "spirv"
         out_dir.mkdir(parents=True, exist_ok=True)
-        # Purge stale artifacts from older shader pipelines (especially legacy .cs.spv / .cs.glsl / .done / .result)
+        # Purge stale artifacts from older shader pipelines (especially legacy .cs.spv / .cs.glsl / .done / .result / shader-cache.pack)
         # so an in-place upgrade never mixes old compute-form SPIR-V with newly generated .res.json reflection layouts.
-        for pattern in ("*.spv", "*.res.json", "*.glsl", "*.done", "*.result", "*.tsv"):
+        for pattern in ("*.spv", "*.res.json", "*.glsl", "*.done", "*.result", "*.tsv", "shader-cache.pack", "shader-cache.pack.tmp"):
             for old in out_dir.glob(pattern):
                 old.unlink(missing_ok=True)
         run(
@@ -89,6 +90,9 @@ def shaders(exefs: Path, romfs: Path, game: Path, work: Path, glslc: str, jobs: 
             ],
             progress_prefix="progress",
         )
+        # Ensure loose shader files are folded into a single TKSPACK1 shader-cache.pack even if an older st-recomp was used.
+        if any(out_dir.glob("*.spv")):
+            pack_spirv_dir(out_dir)
         # Drop any stale pipeline-cache.bin compiled from older shaders so the GPU driver builds compact fresh caches.
         (game / "pipeline-cache.bin").unlink(missing_ok=True)
         return
@@ -111,3 +115,47 @@ def shaders(exefs: Path, romfs: Path, game: Path, work: Path, glslc: str, jobs: 
             print(f"shaders: a worker ended abruptly, again with {jobs} workers", file=sys.stderr)
     for p in (game / "spirv").glob("*.glsl"):  # the runtime reads .spv and .res.json; the GLSL only made them
         p.unlink()
+    pack_spirv_dir(game / "spirv")
+
+
+def pack_spirv_dir(out_dir: Path) -> None:
+    """Fold loose <key>.spv, <key>.res.json, and <key>.cs.spv files into <out_dir>/shader-cache.pack (TKSPACK1)."""
+    suffix_kinds = ((".cs.spv", 5), (".res.json", 2), (".spv", 1))
+    entries: dict[tuple[int, bytes], Path] = {}
+    for p in out_dir.iterdir():
+        if not p.is_file():
+            continue
+        name = p.name
+        for suf, kind in suffix_kinds:
+            if name.endswith(suf):
+                stem = name[: -len(suf)]
+                if len(stem) == 64:
+                    try:
+                        key = bytes.fromhex(stem)
+                    except ValueError:
+                        break
+                    entries[(kind, key)] = p
+                break
+    if not entries:
+        return
+    ordered = sorted(entries.items(), key=lambda kv: kv[0])
+    n = len(ordered)
+    data_off = 16 + n * 48
+    tmp = out_dir / "shader-cache.pack.tmp"
+    dst = out_dir / "shader-cache.pack"
+    blobs: list[bytes] = []
+    index = bytearray(16 + n * 48)
+    struct.pack_into("<8sII", index, 0, b"TKSPACK1", n, 0)
+    cur = data_off
+    for i, ((kind, key), p) in enumerate(ordered):
+        raw = p.read_bytes()
+        blobs.append(raw)
+        struct.pack_into("<32sIIQ", index, 16 + i * 48, key, kind, len(raw), cur)
+        cur += len(raw)
+    with tmp.open("wb") as f:
+        f.write(index)
+        for raw in blobs:
+            f.write(raw)
+    tmp.replace(dst)
+    for _, p in ordered:
+        p.unlink(missing_ok=True)

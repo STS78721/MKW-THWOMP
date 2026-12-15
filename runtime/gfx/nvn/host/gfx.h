@@ -63,9 +63,19 @@ const GfxShader *gfx_shader_load_input(const uint8_t iid[32]);
 // Compute shader by program key with its saved NVN2 c0 resource table counts (so reflect() maps slots identically).
 const GfxShader *gfx_shader_load_compute(const uint8_t iid[32], const uint8_t cs_table[5]);
 // Prepared SPIR-V directory (<game_dir>/spirv or MKW_SPIRV) and ephemeral load/free for offline driver-cache warming.
+// TKSPACK1 cache pack entry kinds (<spirv>/shader-cache.pack, byte-compatible with st-shaders).
+enum {
+    GFX_SHADER_PACK_SPV    = 1,   // <key>.spv
+    GFX_SHADER_PACK_RES    = 2,   // <key>.res.json
+    GFX_SHADER_PACK_USE    = 3,   // <key>.use
+    GFX_SHADER_PACK_IN     = 4,   // in/<key>.in
+    GFX_SHADER_PACK_CS_SPV = 5,   // <key>.cs.spv (task/mesh compute form)
+};
 const char *gfx_shader_prepared_dir(void);
+size_t gfx_shader_pack_foreach(uint32_t kind, int (*cb)(const uint8_t key[32], void *ctx), void *ctx);
 GfxShader *gfx_shader_load_ephemeral(const uint8_t key[32]);
 void gfx_shader_free_ephemeral(GfxShader *s);
+void gfx_shader_shutdown(void);
 // Boot prewarm of the pipeline key records' shaders into out[i]; off with prepared SPIR-V (all NULL, gfx_shader.c).
 void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **out);
 const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);

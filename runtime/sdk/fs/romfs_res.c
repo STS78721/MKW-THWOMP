@@ -180,23 +180,32 @@ static const char *write_overlay(int lines, float lod) {
 
 int gfx_window_shape(int *w, int *h);   // gfx_window_sdl.c
 
-// THWOMP DLSS quality (MKW_DLSS_QUALITY): the lines the game renders at for DLSS mode `mode`, its share of the lines
-// the picture gets in the window (16:9 in it, as patches.c output_size), a multiple of 18 so that the 16:9 width is a
-// multiple of 32 (4K: Quality 1440, Balanced 1260, Performance 1080, Ultra Performance 720); 0 unknown.
+// Unified 6-preset temporal upscaler scale table (Golden Rule §10 — shared by DLSS, FSR 4, FSR 3.1, and XeSS 2):
+// returns the lines the game renders at for preset `mode`, a multiple of 36 (so 16:9 width is a multiple of 32 and
+// MKW's scene depth never comes back 2 lines short: 4K DLAA 2160, Ultra Quality 1656, Quality 1440, Balanced 1260,
+// Performance 1080, Ultra Performance 720); 0 unknown.
 int romfs_dlss_lines(const char *mode) {
-    static const char *const q[] = {"dlaa", "quality", "balanced", "performance", "ultra"};
-    static const float s[] = {1.0f, 2.0f / 3.0f, 0.58f, 0.5f, 1.0f / 3.0f};
+    static const struct { const char *name; float scale; } table[] = {
+        {"dlaa", 1.0f},
+        {"native", 1.0f},
+        {"ultra_quality", 1.0f / 1.3f},
+        {"quality", 2.0f / 3.0f},
+        {"balanced", 10.0f / 17.0f},
+        {"performance", 0.5f},
+        {"ultra", 1.0f / 3.0f},
+        {"ultra_performance", 1.0f / 3.0f},
+    };
     int w = 0, h = 0;
     if (!gfx_window_shape(&w, &h) || h <= 0) return 0;
     if (w > 0 && strcmp(cfg_value("MKW_PICTURE_FIT"), "stretch") && w * 9 < h * 16) h = w * 9 / 16;
-    for (int i = 0; i < 5; i++) {
-        if (strcmp(mode, q[i])) continue;
-        int lines = (int)(h * s[i] / 18.0f + 0.5f) * 18;
-        // Odd multiples of 18 (e.g. 1080p Balanced → 630) make width a multiple of 32 but the game's
-        // scene depth often comes back 2 lines short (630→628). Motion-vector inputs then refuse the
-        // frame (cam size ≠ present crop) and DLSS never evaluates. Prefer a multiple of 36.
+    for (size_t i = 0; i < sizeof table / sizeof *table; i++) {
+        if (strcmp(mode, table[i].name)) continue;
+        int lines = (int)(h * table[i].scale / 18.0f + 0.5f) * 18;
+        // Odd multiples of 18 (e.g. 1080p Balanced -> 630) make width a multiple of 32 but the game's
+        // scene depth often comes back 2 lines short (630->628). Motion-vector inputs then refuse the
+        // frame (cam size != present crop) and temporal SR never evaluates. Prefer a multiple of 36.
         if (lines >= 360 && (lines % 36) == 18) {
-            float target = h * s[i];
+            float target = h * table[i].scale;
             int up = lines + 18, down = lines - 18;
             lines = (down >= 360 && fabsf((float)down - target) <= fabsf((float)up - target)) ? down : up;
         }
@@ -205,14 +214,19 @@ int romfs_dlss_lines(const char *mode) {
     return 0;
 }
 
-// The lines the game renders at, settled once at start: MKW_RESOLUTION's (0: the game's own), or with DLSS
-// (MKW_UPSCALER=dlss) MKW_DLSS_QUALITY's share of the window's, which DLSS then scales up by its mode's own factor
+static int upscaler_is_temporal(const char *u) {
+    return u && (!strcmp(u, "dlss") || !strcmp(u, "fsr4") || !strcmp(u, "fsr3") || !strcmp(u, "xess"));
+}
+
+// The lines the game renders at, settled once at start: MKW_RESOLUTION's (0: the game's own) for spatial/off modes
+// (100% native of chosen resolution), or for temporal upscalers (dlss, fsr4, fsr3, xess) the unified 6-preset quality
+// share of the display/window lines, which the temporal upscaler then reconstructs cleanly to output size.
 int romfs_render_lines(void) {
     static int lines = -1;
     if (lines >= 0) return lines;
     const char *v = cfg_value("MKW_RESOLUTION");
     int n = strcmp(v, "original") ? atoi(v) : 0;
-    if (!strcmp(cfg_value("MKW_UPSCALER"), "dlss")) {
+    if (upscaler_is_temporal(cfg_value("MKW_UPSCALER"))) {
         int d = romfs_dlss_lines(cfg_value("MKW_DLSS_QUALITY"));
         if (d > 0) n = d;
     }

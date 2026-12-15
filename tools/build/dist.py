@@ -126,6 +126,10 @@ WIN_DLLS = ["SDL3.dll", "libopus-0.dll", "libusb-1.0.dll"]   # libusb: SDL3.dll 
 # Reflex on Vulkan).
 DLSS_DLLS = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll",
              "sl.reflex.dll", "sl.pcl.dll", "NvLowLatencyVk.dll"]
+# AMD FidelityFX SDK 2.4.0 (FSR 4.1.2 ML / INT8 Lite / FSR 3.1.6 + Native Vulkan FSR-FG)
+FSR_DLLS = ["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_framegeneration_vk.dll"]
+# Intel XeSS SDK 3.0.2 (XeSS 2/3 Super Resolution, XeSS-FG / MFG, Intel XeLL)
+XESS_DLLS = ["libxess.dll", "libxess_fg.dll", "libxell.dll"]
 
 
 def sha256(path: Path) -> str:
@@ -292,6 +296,27 @@ def main() -> None:
                 (out / dll).write_bytes(z.read(f"bin/x64/{dll}"))
             (out / "licenses").mkdir(exist_ok=True)
             (out / "licenses/NVIDIA-Streamline-license.txt").write_bytes(z.read("license.txt"))
+        vendor_dirs = [
+            Path(os.environ.get("MKW_VENDOR_DLL_DIR", "")) if os.environ.get("MKW_VENDOR_DLL_DIR") else None,
+            ROOT / "build/win/vendor-dlls",
+            Path(r"C:\Games\SkywardTears\bin"),
+            Path(r"C:\Games\MKW-PureRust-Test"),
+        ]
+        for group_name, dll_list in (("AMD FidelityFX 2.4.0", FSR_DLLS), ("Intel XeSS 3.0.2", XESS_DLLS)):
+            found = next((d for d in vendor_dirs if d and all((d / dll).is_file() for dll in dll_list)), None)
+            if found:
+                for dll in dll_list:
+                    shutil.copy2(found / dll, out / dll)
+                print(f"bundled {group_name} DLLs from {found}")
+            else:
+                print(f"note: {group_name} DLLs not found locally (set MKW_VENDOR_DLL_DIR to bundle)")
+        for src_lic, dst_name in (
+            (ROOT / "runtime/third_party/fidelityfx/LICENSE.md", "AMD-FidelityFX-SDK-LICENSE.md"),
+            (ROOT / "runtime/third_party/xess/LICENSE-INTEL-XESS-SDK.txt", "Intel-XeSS-SDK-LICENSE.txt"),
+        ):
+            if src_lic.is_file():
+                (out / "licenses").mkdir(exist_ok=True)
+                shutil.copy2(src_lic, out / "licenses" / dst_name)
     copy_sources(setup / "src")
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file() and not p.is_symlink())
     print(f"{out}: {size / 2**20:.0f} MiB")

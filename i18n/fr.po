@@ -641,10 +641,10 @@ msgstr "Mise à l'échelle de la fenêtre"
 #| "detail sharper than bilinear."
 msgctxt "UI_MENU_UPSCALER_DESC"
 msgid ""
-"How the picture is scaled when the window is larger than the game resolution. FSR keeps edges and "
-"detail sharper than bilinear. NVIDIA DLSS (RTX graphics cards) rebuilds the picture from several "
-"frames with the game's depth and motion: the sharpest, and it smooths edges too. Switching to or "
-"from DLSS takes a restart."
+"How the picture is scaled to the window. Temporal upscalers (NVIDIA DLSS, AMD FSR 4, AMD FSR 3.1, "
+"Intel XeSS 2) reconstruct sharp detail across frames from engine depth and motion vectors and "
+"automatically set the internal 3D render resolution from the Quality preset. Spatial scalers (FSR "
+"1.0, NVIDIA NIS, MAKO, Bilinear, Off) render at your chosen Internal resolution."
 msgstr ""
 "Comment l'image est agrandie quand la fenêtre est plus grande que la résolution du jeu. FSR garde "
 "les bords et les détails plus nets que le bilinéaire."
@@ -689,14 +689,15 @@ msgid "CNN"
 msgstr ""
 
 msgctxt "UI_MENU_DLSS_QUALITY"
-msgid "DLSS quality"
+msgid "Upscaler quality"
 msgstr ""
 
 msgctxt "UI_MENU_DLSS_QUALITY_DESC"
 msgid ""
-"How much of your display the game renders before DLSS fills in the rest: DLAA all of it, Quality "
-"two thirds, Balanced a little over half, Performance half, Ultra Performance a third. The game "
-"resolution follows it; the size the game renders at is shown under the choice."
+"How much of your display the game renders before temporal upscaling (DLSS, FSR 4, FSR 3.1, or "
+"XeSS) reconstructs the rest: Native / DLAA (100%), Ultra Quality (~77%), Quality (67%), Balanced "
+"(~59%), Performance (50%), or Ultra Performance (33%). The internal resolution follows this "
+"preset; the exact render size is shown under the choice."
 msgstr ""
 
 msgctxt "UI_MENU_DLSS_DLAA"
@@ -720,7 +721,7 @@ msgid "Ultra Performance"
 msgstr ""
 
 msgctxt "UI_MENU_RESOLUTION_BY_DLSS"
-msgid "With NVIDIA DLSS the game resolution follows DLSS quality."
+msgid "Follows the temporal upscaler Quality preset."
 msgstr ""
 
 msgctxt "UI_MENU_PICTURE_FIT"
@@ -2690,3 +2691,222 @@ msgstr ""
 msgctxt "UI_PLAYER_FAILED"
 msgid "The profile could not be saved (the log says why)."
 msgstr "Le profil n'a pas pu être enregistré (le journal indique pourquoi)."
+
+msgctxt "UI_MENU_FULLSCREEN_WINDOWED"
+msgid "Windowed"
+msgstr ""
+
+msgctxt "UI_MENU_FULLSCREEN_FULL"
+msgid "Fullscreen"
+msgstr ""
+
+msgctxt "UI_MENU_FULLSCREEN_BORDERLESS"
+msgid "Borderless (DWM-Safe)"
+msgstr ""
+
+msgctxt "UI_MENU_DWM_SAFE"
+msgid "DWM-safe fullscreen"
+msgstr ""
+
+msgctxt "UI_MENU_DWM_SAFE_DESC"
+msgid ""
+"Keeps borderless fullscreen inside Windows DWM composition instead of DirectFlip/MPO. Automatic "
+"turns it on for virtual displays (Parsec, IddCx, VDD) to avoid Windows 11 dwmcore crashes."
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_FSR4"
+msgid "AMD FSR 4"
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_FSR3"
+msgid "AMD FSR 3.1"
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_XESS"
+msgid "Intel XeSS 2"
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_NIS"
+msgid "NVIDIA NIS"
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_MAKO"
+msgid "MAKO Spatial"
+msgstr ""
+
+msgctxt "UI_MENU_UPSCALER_OFF"
+msgid "Off (Native)"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS_ULTRA_Q"
+msgid "Ultra Quality"
+msgstr ""
+
+msgctxt "UI_MENU_FSR4_MODEL"
+msgid "FSR 4 model"
+msgstr ""
+
+msgctxt "UI_MENU_FSR4_MODEL_DESC"
+msgid ""
+"Auto selects the best FidelityFX upscaler for this GPU (FSR 4.1.2 ML on RDNA 4, INT8 Lite on "
+"supported GPUs, or FSR 3.1.6 fallback). INT8 Lite selects the lighter shader model."
+msgstr ""
+
+msgctxt "UI_MENU_FSR4_AUTO"
+msgid "Auto"
+msgstr ""
+
+msgctxt "UI_MENU_FSR4_LITE"
+msgid "INT8 Lite"
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_TEMPORAL"
+msgid "%s %s (%ux%u to %ux%u)"
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_NIS"
+msgid "NVIDIA NIS"
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_MAKO"
+msgid "MAKO Spatial"
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_OFF"
+msgid "Native (Off)"
+msgstr ""
+
+msgctxt "UI_MENU_OV_FMT_NIS"
+msgid "NVIDIA NIS, sharpness %d%%"
+msgstr ""
+
+msgctxt "UI_MENU_OV_FMT_MAKO"
+msgid "MAKO Spatial, sharpness %d%%"
+msgstr ""
+
+msgctxt "UI_MENU_FG_TYPE_FSR"
+msgid "AMD FSR Frame Gen"
+msgstr ""
+
+msgctxt "UI_MENU_FG_TYPE_XESS"
+msgid "Intel XeSS-FG"
+msgstr ""
+
+msgctxt "UI_MENU_FG_FSR_ABOUT"
+msgid ""
+"AMD Native Vulkan FSR Frame Generation (FidelityFX SDK 2.4.0): 2x interpolation driven by native "
+"engine depth, camera motion vectors and pre-HUD separation. Runs on any Vulkan GPU."
+msgstr ""
+
+msgctxt "UI_MENU_FG_XESS_ABOUT"
+msgid ""
+"Intel XeSS Frame Generation (XeSS SDK 3.0.2): 2x-4x interpolation driven by native engine depth "
+"and camera motion vectors via a Windows DX12 interop swapchain, paired with Intel XeLL low "
+"latency."
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_FSR_FG"
+msgid "AMD FSR FG 2x"
+msgstr ""
+
+msgctxt "UI_MENU_ADVG_XESS_FG"
+msgid "Intel XeSS-FG %dx"
+msgstr ""
+
+msgctxt "UI_MENU_GROUP_DLSS5"
+msgid "DLSS 5 Neural Rendering (BYO-DLL)"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5"
+msgid "DLSS 5 Neural Rendering"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_DESC"
+msgid ""
+"Opt-in NVIDIA DLSS 5 Neural Rendering. Requires placing your own nvngx_dlssnr.dll beside mkw.exe "
+"on an RTX GPU. Operates in linear colour space using native engine depth and motion vectors."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_PRESET"
+msgid "Neural preset"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_PRESET_DESC"
+msgid "Model preset passed to nvngx_dlssnr.dll (Auto, 1, 2 or 3)."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STYLE"
+msgid "Neural style"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STYLE_DESC"
+msgid "Visual style preset for DLSS 5 Neural Rendering (Default, Natural or Cinematic)."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STYLE_DEFAULT"
+msgid "Default"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STYLE_NATURAL"
+msgid "Natural"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STYLE_CINEMATIC"
+msgid "Cinematic"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_INTENSITY"
+msgid "Neural intensity"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_INTENSITY_DESC"
+msgid "Overall neural rendering strength (0-200%, default 100%)."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STRUCTURE"
+msgid "Structure preservation"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_STRUCTURE_DESC"
+msgid "Geometry and edge structure fidelity (0-200%, default 100%)."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_TONE"
+msgid "Tone balance"
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_TONE_DESC"
+msgid "Exposure and colour tone balance (0-200%, default 100%)."
+msgstr ""
+
+msgctxt "UI_MENU_DLSS5_MISSING"
+msgid "Place nvngx_dlssnr.dll beside mkw.exe to enable (not bundled)"
+msgstr ""
+
+msgctxt "UI_MENU_ANTILAG2"
+msgid "AMD Anti-Lag 2"
+msgstr ""
+
+msgctxt "UI_MENU_ANTILAG2_DESC"
+msgid "Hardware low-latency pacing via VK_AMD_anti_lag on supported AMD Radeon GPUs and Steam Deck."
+msgstr ""
+
+msgctxt "UI_MENU_XELL"
+msgid "Intel XeLL"
+msgstr ""
+
+msgctxt "UI_MENU_XELL_DESC"
+msgid ""
+"Intel Xe Low Latency pacing via libxell.dll. Automatically enabled with Intel XeSS-FG, or usable "
+"standalone."
+msgstr ""
+
+msgctxt "UI_MENU_FRAMEWARP"
+msgid "Frame Warp (Experimental)"
+msgstr ""
+
+msgctxt "UI_MENU_FRAMEWARP_DESC"
+msgid ""
+"Experimental pure-Vulkan Reflex 2-style late camera/depth reprojection. Off by default; may show "
+"edge artifacts during rapid turns."
+msgstr ""

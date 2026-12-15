@@ -38,10 +38,15 @@ extern "C" {
 #include "sysinfo.h"
 #include "ui/menu/menu.h"
 #include "ui_text.h"
+#include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
+#include "vk_xess.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
+int vk_dlss_active(void);
 uint32_t vk_dlssg_running(void);
 uint32_t vk_dlssg_take_presented(void);
 extern const char rt_port_version[];
@@ -524,7 +529,8 @@ static void perf_lows(double mean_ns) {
     snprintf(g_perf_01pct, sizeof g_perf_01pct, "0.1%% %.0f", sorted[i01] ? 1e9 / sorted[i01] : 0.0);
 }
 
-static int g_perf_dlssg;   // Streamline proxy presents accumulated in the current window
+static int g_perf_dlssg;   // Streamline / FSR-FG / XeSS-FG generated presents accumulated in the current window
+static uint64_t g_perf_fsrfg_last, g_perf_xefg_last;
 
 static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
     if (cfg_version() != g_perf_ver) {
@@ -536,6 +542,8 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
             g_perf_1pct[0] = g_perf_01pct[0] = g_perf_ms[0] = 0;
             g_perf_dlssg = 0;
             (void)vk_dlssg_take_presented();
+            g_perf_fsrfg_last = vk_fsr_fg_generated_frames();
+            g_perf_xefg_last = vk_xefg_generated_frames();
             if (m == 2) perf_gpu_once(t);
             perfmon_mode(m);
         }
@@ -544,6 +552,14 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
     if (g_perf_mode < 1) return;   // (the full panel shows the frame-generation rates counted here too)
     uint32_t dlssg_dp = vk_dlssg_take_presented();
     bool dlssg = vk_dlssg_running() > 0;
+    bool fsrfg = vk_fsr_fg_active() != 0;
+    bool xefg = vk_xefg_active() != 0;
+    uint64_t fcur = vk_fsr_fg_generated_frames();
+    uint64_t xcur = vk_xefg_generated_frames();
+    uint64_t fdp = fcur >= g_perf_fsrfg_last ? fcur - g_perf_fsrfg_last : 0;
+    uint64_t xdp = xcur >= g_perf_xefg_last ? xcur - g_perf_xefg_last : 0;
+    g_perf_fsrfg_last = fcur;
+    g_perf_xefg_last = xcur;
     uint64_t d = now - g_perf_last_ns;
     bool game = frame != g_perf_last_frame;   // (each present of frame generation's made frames has the same number)
     g_perf_last_frame = frame;
@@ -555,6 +571,8 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
         g_perf_frames++;
         g_perf_game += game;
         if (dlssg) g_perf_dlssg += (int)dlssg_dp;
+        else if (fsrfg) g_perf_dlssg += (int)fdp;
+        else if (xefg) g_perf_dlssg += (int)xdp;
         if (d > g_perf_max_ns) g_perf_max_ns = d;
         g_dt_ring[g_dt_head] = (uint32_t)d;   // d <= 2 s here
         g_dt_head = (g_dt_head + 1) % 1000;
@@ -562,9 +580,11 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
         if (g_perf_win_ns >= 500000000ull) {
             double s = 1e9 / (double)g_perf_win_ns;
             perf_lows((double)g_perf_win_ns / g_perf_frames);
-            double shown_n = dlssg && g_perf_dlssg > 0 ? (double)g_perf_dlssg : (double)g_perf_frames;
+            double shown_n = dlssg && g_perf_dlssg > 0 ? (double)g_perf_dlssg
+                           : (fsrfg || xefg) ? (double)(g_perf_frames + g_perf_dlssg)
+                           : (double)g_perf_frames;
             g_perf_fg_game = g_perf_game * s, g_perf_fg_shown = shown_n * s;
-            if (dlssg || strcmp(cfg_value("MKW_FRAMEGEN"), "off"))
+            if (dlssg || fsrfg || xefg || strcmp(cfg_value("MKW_FRAMEGEN"), "off"))
                 snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS_FG), g_perf_fg_game, g_perf_fg_shown);
             else   // THWOMP: "45.9 FPS" (whole numbers from 100)
                 snprintf(g_perf_text, sizeof g_perf_text, g_perf_fg_shown >= 100 ? "%.0f FPS" : "%.1f FPS",
@@ -629,9 +649,22 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     int lines = romfs_resolution_lines();
     if (lines > 0) snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)(lines * 16 / 9), (unsigned)lines);
     else snprintf(v[2], sizeof v[2], "%s", menu_text(lines ? UI_MENU_OV_NONE : UI_MENU_RESOLUTION_ORIGINAL));
-    if (t->scaler == 2) {
-        int s = cfg_int("MKW_SHARPNESS");
-        snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), s < 0 ? 0 : s > 100 ? 100 : s);
+    const char *u = cfg_value("MKW_UPSCALER");
+    int s = cfg_int("MKW_SHARPNESS");
+    int sc = s < 0 ? 0 : s > 100 ? 100 : s;
+    if (!strcmp(u, "dlss") && vk_dlss_active()) {
+        snprintf(v[3], sizeof v[3], "%s", menu_text(UI_MENU_UPSCALER_DLSS));
+    } else if ((!strcmp(u, "fsr4") || !strcmp(u, "fsr3")) && vk_fsr4_available()) {
+        const char *ver = vk_fsr4_version_str();
+        snprintf(v[3], sizeof v[3], "AMD FSR %s", (ver && *ver) ? ver : (!strcmp(u, "fsr3") ? "3.1" : "4"));
+    } else if (!strcmp(u, "xess") && vk_xess_available()) {
+        snprintf(v[3], sizeof v[3], "%s", menu_text(UI_MENU_UPSCALER_XESS));
+    } else if (t->scaler == 2) {
+        snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), sc);
+    } else if (t->scaler == 3) {
+        snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_NIS), sc);
+    } else if (t->scaler == 4) {
+        snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_MAKO), sc);
     } else {
         snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
     }
@@ -675,7 +708,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         static const PerfCol c3[] = {{UI_MENU_OV_FMT_POWER, 888}, {UI_MENU_OV_FMT_MHZ, 8888}, {UI_MENU_OV_GAME_PCT, 100},
                                      {UI_MENU_OV_GAME_GB, 888.8f}};
         float fg_w = 0.0f;
-        if (vk_dlssg_running() || strcmp(cfg_value("MKW_FRAMEGEN"), "off")) {
+        if (vk_dlssg_running() || vk_fsr_fg_active() || vk_xefg_active() || strcmp(cfg_value("MKW_FRAMEGEN"), "off")) {
             char fgb[64];
             snprintf(fgb, sizeof fgb, menu_text(UI_PERF_LINE_FPS_FG), 888.0, 888.0);
             fg_w = ImGui::CalcTextSize(fgb).x;
@@ -702,7 +735,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         perf_cell(UI_MENU_OV_GAME_GB, perf_gb(s.ram_game_mb));
         ImGui::TableNextColumn();   // the frame row: no label, the rate in its place
         char b[64];
-        if ((vk_dlssg_running() || strcmp(cfg_value("MKW_FRAMEGEN"), "off")) && g_perf_fg_shown > 0)   // "60/180 fps" with frame generation
+        if ((vk_dlssg_running() || vk_fsr_fg_active() || vk_xefg_active() || strcmp(cfg_value("MKW_FRAMEGEN"), "off")) && g_perf_fg_shown > 0)   // "60/180 fps" with frame generation
             snprintf(b, sizeof b, menu_text(UI_PERF_LINE_FPS_FG), g_perf_fg_game, g_perf_fg_shown);
         else
             snprintf(b, sizeof b, menu_text(UI_MENU_OV_FPS), s.fps);

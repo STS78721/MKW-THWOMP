@@ -33,14 +33,14 @@ static int save_ok = 1;                         // the last cfg_save_to wrote (o
 // Every name the runtime reads (and the patch sets in generated/), without the prefix. A file key outside this list is
 // logged as unknown. A new variable goes here too, or its ini key logs a harmless "unknown key" line.
 static const char *const known[] = {
-    "AB", "ANISO", "APP_POOL", "ASPECT", "ASSUME_FOCUS", "ASTC", "ASTC_BC1", "ASTC_BC7", "ASTC_PROBE_LEVEL", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS",
+    "AB", "ANISO", "ANTILAG2", "APP_POOL", "ASPECT", "ASSUME_FOCUS", "ASTC", "ASTC_BC1", "ASTC_BC7", "ASTC_PROBE_LEVEL", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS",
     "BACKGROUND_MUTE", "BACKGROUND_WINDOW", "BIND_A", "BIND_B", "BIND_DOWN", "BIND_L", "BIND_LCLICK", "BIND_LEFT", "BIND_LSTICK_DOWN", "BIND_LSTICK_LEFT",
     "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
     "BIND_ZL", "BIND_ZR", "BUTTON_ICONS", "CORE_DIAG", "CRIT", "CRIT_OUT", "CTL", "DESC_TEMPLATE", "DETAIL_DISTANCE", "DEVICE_PROFILE", "DUMP", "DUMP_BUF", "DUMP_DIR", "DUMP_DRAWS", "DUMP_DRAWS_RECT", "DUMP_LOG",
     "EXEFS", "FEEDBACK", "FG_BIAS", "FG_DUMP", "FG_DUMP_DIR", "FG_LAMBDA", "FG_PROBE", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
-    "FLIGHT_THUMBS", "FIRST_STORE", "FPS", "FRAMEGEN", "FRAMEGEN_TYPE", "FRAMEWARP", "FRAMEWARP_DEBUG", "FRAMEWARP_MODE", "FRAMEWARP_STRENGTH", "DLSSG", "DLSSG_PRESET", "FREEZE_IDLE", "GLYPH_DUMP", "FREE_CORES", "FULLSCREEN", "GAME_DIR", "GPL", "GPL_DRAW_BUILD", "GPU",
+    "FLIGHT_THUMBS", "FIRST_STORE", "FPS", "FRAMEGEN", "FRAMEGEN_TYPE", "FRAMEWARP", "FRAMEWARP_DEBUG", "FRAMEWARP_MODE", "FRAMEWARP_STRENGTH", "FSR4_MODEL", "FSR_DEBUG", "FSR_DIR", "FSR_FG_DEBUG", "DLSS5", "DLSS5_INTENSITY", "DLSS5_PRESET", "DLSS5_STRUCTURE", "DLSS5_STYLE", "DLSS5_TONE", "DLSSG", "DLSSG_PRESET", "DLSS_LOG", "DWM_SAFE_FULLSCREEN", "FREEZE_IDLE", "GLYPH_DUMP", "FREE_CORES", "FULLSCREEN", "GAME_DIR", "GPL", "GPL_DRAW_BUILD", "GPU",
     "GPU_CRUMBS", "GPU_CRUMBS_DRAW", "HDR", "HDR_FAKE", "GPU_INDEX", "GPU_MEM_LIMIT", "GPU_NAME", "IMPORT_FAIL", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LAN", "LAN_IP", "LANG",
     "LOCALE", "MEMORY", "MERGE_SIMD", "MESH_COMPUTE", "MENU_LANG", "MENU_TEST", "MENU_THEME", "REFLEX", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_GAMMA", "COLOR_PRESET", "COLOR_SATURATION",
     "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MIRROR_MERGE", "MIRROR_MERGE_ALL", "MIRROR_MERGE_CENSUS", "MIRROR_MERGE_TIME", "MODS", "MODS_ACK", "MODS_PLAYED", "MOTION",
@@ -55,15 +55,16 @@ static const char *const known[] = {
     "SHADER_MEMO", "SHADOW_AUTO_RUNS", "SHADOW_DRAWS", "SHADOW_SIZE", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPARSE_IMAGES", "SPARSE_MIB", "SPARSE_NO_BUFFER", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SPLIT_US", "STICK_DEADZONE", "SWITCH2", "SWKBD_ANSWER",
     "SKIP_PROGRAMS", "NV_SKIP22", "SWKBD_TEST", "TEX_ALIAS", "TEX_MAX", "TEX_MEMO", "TEX_OVERWRITTEN", "TEX_QUALITY", "TEX_RELEASED_MIB", "TEX_WB_BYTES", "TIMER_1MS", "TRACE", "TURBO", "TURBO_SPEED", "SKIP_MOVIES", "SEED", "UNLOCK_ALL", "QUICK_RACE", "FREEZE_KEYS", "QUALITY", "TRACE_UBO", "TRACE_UBO_OUT", "UBO_SNAPSHOT", "UPSCALER", "DLSS_MODEL", "DLSS_QUALITY", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_TEX_POOL_MIN", "VK_VALIDATION", "VK14_HOST_COPY", "VOLUME", "VRAM_HEADROOM", "VRAM_LOG", "VRAM_MARGIN", "VS_OUTS", "WB_CENSUS", "WB_PAR",
-    "UPDATE_AS", "UPDATE_CHECK", "UPDATE_REPO", "WINDOW_SIZE", "XKEY", "ZSTD_CHECK", "ZSTD_NATIVE",
+    "UPDATE_AS", "UPDATE_CHECK", "UPDATE_REPO", "WINDOW_SIZE", "XELL", "XESS_DEBUG", "XESS_DIR", "XKEY", "ZSTD_CHECK", "ZSTD_NATIVE",
 };
 
 // The mkw.ini section a key cfg_set may write goes to when the file lacks it (mkw.ini.example's sections).
 static const struct { const char *key, *section; } sections[] = {
-    {"FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
-    {"GPU_INDEX", "display"}, {"UPSCALER", "display"}, {"DLSS_MODEL", "display"}, {"DLSS_QUALITY", "display"}, {"HDR", "display"}, {"SHARPNESS", "display"}, {"PICTURE_FIT", "display"},
-    {"DEVICE_PROFILE", "display"}, {"RESOLUTION", "display"}, {"ASPECT", "display"}, {"FPS", "display"}, {"FRAMEGEN", "display"}, {"REFLEX", "display"},
+    {"FULLSCREEN", "display"}, {"DWM_SAFE_FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
+    {"GPU_INDEX", "display"}, {"UPSCALER", "display"}, {"DLSS_MODEL", "display"}, {"DLSS_QUALITY", "display"}, {"FSR4_MODEL", "display"}, {"HDR", "display"}, {"SHARPNESS", "display"}, {"PICTURE_FIT", "display"},
+    {"DEVICE_PROFILE", "display"}, {"RESOLUTION", "display"}, {"ASPECT", "display"}, {"FPS", "display"}, {"FRAMEGEN", "display"}, {"REFLEX", "display"}, {"ANTILAG2", "display"}, {"XELL", "display"},
     {"FRAMEGEN_TYPE", "display"}, {"DLSSG", "display"}, {"DLSSG_PRESET", "display"},
+    {"DLSS5", "display"}, {"DLSS5_PRESET", "display"}, {"DLSS5_STYLE", "display"}, {"DLSS5_INTENSITY", "display"}, {"DLSS5_STRUCTURE", "display"}, {"DLSS5_TONE", "display"},
     {"FRAMEWARP", "display"}, {"FRAMEWARP_MODE", "display"}, {"FRAMEWARP_STRENGTH", "display"}, {"FRAMEWARP_DEBUG", "display"},
     {"QUALITY", "graphics"}, {"ANISO", "graphics"}, {"TEX_QUALITY", "graphics"}, {"DETAIL_DISTANCE", "graphics"}, {"SHADOW_SIZE", "graphics"},
     {"MENU_LANG", "language"}, {"MENU_THEME", "language"}, {"COLOR_PRESET", "display"}, {"COLOR_BRIGHTNESS", "display"},
@@ -97,20 +98,25 @@ static const struct { const char *key, *section; } sections[] = {
 #define RESTART 0
 static const CfgMeta metas[] = {
     // Screen
-    {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
-    {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
+    {"FULLSCREEN", "0", "0|1|2", LIVE}, {"DWM_SAFE_FULLSCREEN", "auto", "auto|0|1", LIVE},
+    {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
+    {"VK_PRESENT", "fifo", "fifo|mailbox|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
 
     {"PERF_OVERLAY", "off", "off|fps|full", LIVE}, {"FPS", "auto", "auto|30|60", LIVE},
     {"FRAMEGEN", "off", "off|auto|2|3|4", LIVE},
-    // THWOMP: whose frame generation: the port's (MKW_FRAMEGEN) or NVIDIA DLSS frame generation (MKW_DLSSG, its
-    // multiplier, with DLSS; vk_dlss.c), whose plugins load at start; the preset goes into the driver profile
-    {"FRAMEGEN_TYPE", "thwomp", "thwomp|dlss", RESTART}, {"DLSSG", "off", "off|2|3|4|5|6", LIVE},
+    // THWOMP: multi-vendor frame generation (THWOMP optical flow, NVIDIA DLSS-G, AMD Native Vulkan FSR-FG, Intel XeSS-FG)
+    {"FRAMEGEN_TYPE", "thwomp", "thwomp|dlss|fsr|xess", RESTART}, {"DLSSG", "off", "off|2|3|4|5|6", LIVE},
     {"DLSSG_PRESET", "default", "default|a|b|c", RESTART},
+    // Opt-in BYO-DLL DLSS 5 Neural Rendering (off by default)
+    {"DLSS5", "off", "off|on", LIVE}, {"DLSS5_PRESET", "auto", "auto|1|2|3", LIVE},
+    {"DLSS5_STYLE", "default", "default|natural|cinematic", LIVE}, {"DLSS5_INTENSITY", "100", "0..200", LIVE},
+    {"DLSS5_STRUCTURE", "100", "0..200", LIVE}, {"DLSS5_TONE", "100", "0..200", LIVE},
     {"FRAMEWARP", "0", "0|1", LIVE}, {"FRAMEWARP_MODE", "auto", "auto|rstick|steer|demo", LIVE},
     {"FRAMEWARP_STRENGTH", "1.0", "0.1..4.0", LIVE}, {"FRAMEWARP_DEBUG", "0", "0|1|2", LIVE},
-    {"UPSCALER", "fsr", "fsr|bilinear|dlss", LIVE},
+    {"UPSCALER", "fsr", "fsr|fsr4|fsr3|xess|nis|mako|bilinear|off|dlss", LIVE},
     {"DLSS_MODEL", "transformer", "transformer|transformer2|cnn", LIVE},   // cnn: legacy Preset F for older GPUs
-    {"DLSS_QUALITY", "quality", "dlaa|quality|balanced|performance|ultra", RESTART}, {"SHARPNESS", "80", "0..100", LIVE},
+    {"DLSS_QUALITY", "quality", "dlaa|ultra_quality|quality|balanced|performance|ultra", RESTART},
+    {"FSR4_MODEL", "auto", "auto|lite", LIVE}, {"SHARPNESS", "80", "0..100", LIVE},
     {"PICTURE_FIT", "keep", "keep|stretch", LIVE}, {"HDR", "auto", "auto|off", LIVE},   // auto: HDR when the display is (hdr6c, 12/11/2026)
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
     {"RESOLUTION", "original", "original|540|720|900|1080|1440|2160", RESTART},
@@ -135,6 +141,7 @@ static const CfgMeta metas[] = {
     {"SHOW_LAUNCHER", "1", "0|1", RESTART},   // Off: plain start skips the start screen (main.c want_launcher)
     {"MENU_THEME", "steeltemple", "dark|light|steeltemple", LIVE},
     {"REFLEX", "off", "off|on|boost", LIVE},
+    {"ANTILAG2", "off", "off|on", LIVE}, {"XELL", "off", "off|on", LIVE},
     {"COLOR_PRESET", "default", "default|vivid|clarity|custom", LIVE}, {"COLOR_BRIGHTNESS", "0", "-30..30", LIVE},
     {"COLOR_CONTRAST", "100", "70..150", LIVE}, {"COLOR_SATURATION", "100", "50..200", LIVE},
     {"COLOR_GAMMA", "1", "0.8..1.2", LIVE},

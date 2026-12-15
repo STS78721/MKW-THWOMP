@@ -1,0 +1,55 @@
+// Colour coding around DLSS 5 Neural Rendering (runtime/vk_dlssnr.c). The model works on display-like values in 0..1;
+// the engine's upscaled scene is linear, pre-exposed and unbounded. Mode 0 codes the scene for the model: linear up to
+// KNEE, the rest of the range compressed towards 1 by the brightest channel (so hues hold), then the sRGB curve. Mode 1
+// undoes it on the model's output. The coding is steep near 1, where a small change by the model would become a large
+// one, so highlights fade back to the engine's own pixels.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D scene;
+layout(set = 0, binding = 1) uniform sampler2D model;   // mode 1
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform P {
+    ivec2 off;    // where the picture starts in scene
+    ivec2 size;
+    int mode;
+} pc;
+
+const float KNEE = 0.6;
+const float HOLD_FROM = 4.0, HOLD_ALL = 8.0;   // scene values over which the engine's pixel takes over
+
+float max3(vec3 c) { return max(c.r, max(c.g, c.b)); }
+vec3 to_srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+vec3 from_srgb(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+
+vec3 encode(vec3 c) {
+    float m = max3(c);
+    if (m > KNEE) {
+        float u = (m - KNEE) / (1.0 - KNEE);
+        c *= (KNEE + (1.0 - KNEE) * u / (1.0 + u)) / m;
+    }
+    return to_srgb(clamp(c, 0.0, 1.0));
+}
+
+vec3 decode(vec3 s) {
+    vec3 c = from_srgb(clamp(s, 0.0, 1.0));
+    float m = max3(c);
+    if (m > KNEE) {
+        float v = min((m - KNEE) / (1.0 - KNEE), 0.98);
+        c *= (KNEE + (1.0 - KNEE) * v / (1.0 - v)) / m;
+    }
+    return c;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size))) return;
+    vec3 s = texelFetch(scene, p + pc.off, 0).rgb;
+    s = any(isnan(s)) || any(isinf(s)) ? vec3(0.0) : max(s, vec3(0.0));
+    vec3 c;
+    if (pc.mode == 0) c = encode(s);
+    else {
+        c = texelFetch(model, p, 0).rgb;
+        c = any(isnan(c)) ? s : mix(decode(c), s, smoothstep(HOLD_FROM, HOLD_ALL, max3(s)));
+    }
+    imageStore(dst, p, vec4(c, 1.0));
+}

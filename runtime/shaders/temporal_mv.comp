@@ -1,0 +1,140 @@
+#version 450
+// SteelTemple Universal Present-Stage Optical-Flow Motion Vector Shader (temporal_mv.comp).
+// Computes dense pixel-space motion vectors (prev_xy - cur_xy) in RG16F for non-UE5 / non-NVN2-DLSS Switch 2 titles
+// so NVIDIA Streamline DLSS 4/4.5, Streamline DLSS-G MFG, AMD FSR 4.1.2 / 3.1.6, and Intel XeSS 2 execute natively on GPU.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrev;
+layout(set = 0, binding = 1) uniform sampler2D uCur;
+layout(set = 0, binding = 2, rg16f) writeonly uniform image2D uMv;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint reset;
+    float flow_scale;
+} pc;
+
+shared uint s_macro_cut;
+shared vec2 s_mv[8][8];
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+float patch_cost(vec2 uv, vec2 mv_px, vec2 inv_sz) {
+    // Candidate mv_px points from current pixel -> previous pixel (prev_xy - cur_xy).
+    vec2 p_uv = clamp(uv + mv_px * inv_sz, vec2(0.0), vec2(1.0));
+    vec2 s = 2.0 * inv_sz;
+    float sad = 0.0;
+    sad += abs(luma(texture(uPrev, p_uv).rgb) - luma(texture(uCur, uv).rgb)) * 2.0;
+    sad += abs(luma(texture(uPrev, p_uv + vec2( s.x,  0.0)).rgb) - luma(texture(uCur, uv + vec2( s.x,  0.0)).rgb));
+    sad += abs(luma(texture(uPrev, p_uv + vec2(-s.x,  0.0)).rgb) - luma(texture(uCur, uv + vec2(-s.x,  0.0)).rgb));
+    sad += abs(luma(texture(uPrev, p_uv + vec2( 0.0,  s.y)).rgb) - luma(texture(uCur, uv + vec2( 0.0,  s.y)).rgb));
+    sad += abs(luma(texture(uPrev, p_uv + vec2( 0.0, -s.y)).rgb) - luma(texture(uCur, uv + vec2( 0.0, -s.y)).rgb));
+    // Regularization suppresses false motion on flat sky / uniform court surfaces.
+    return sad * (1.0 / 6.0) + 0.002 * length(mv_px);
+}
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    uvec2 lid = gl_LocalInvocationID.xy;
+    bool in_bounds = (pos.x < pc.width && pos.y < pc.height);
+
+    if (pc.reset != 0u) {
+        if (in_bounds) imageStore(uMv, ivec2(pos), vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // 5-tap macro scene-cut / black-fade guard once per 16x16 workgroup.
+    if (lid.x == 0u && lid.y == 0u) {
+        const vec2 macro_taps[5] = vec2[5](
+            vec2(0.50, 0.50), vec2(0.25, 0.25), vec2(0.75, 0.25), vec2(0.25, 0.75), vec2(0.75, 0.75)
+        );
+        float macro_diff = 0.0;
+        float macro_lprev = 0.0;
+        float macro_lcur = 0.0;
+        for (int i = 0; i < 5; i++) {
+            vec3 tp = texture(uPrev, macro_taps[i]).rgb;
+            vec3 tc = texture(uCur, macro_taps[i]).rgb;
+            macro_diff += length(tc - tp);
+            macro_lprev += luma(tp);
+            macro_lcur += luma(tc);
+        }
+        macro_diff *= 0.2;
+        macro_lprev *= 0.2;
+        macro_lcur *= 0.2;
+        s_macro_cut = (macro_diff > 0.24 || abs(macro_lcur - macro_lprev) > 0.14 ||
+                       macro_lprev < 0.015 || macro_lcur < 0.015) ? 1u : 0u;
+    }
+    barrier();
+
+    if (s_macro_cut != 0u) {
+        if (in_bounds) imageStore(uMv, ivec2(pos), vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 inv_sz = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(pos) + 0.5) * inv_sz;
+
+    // Coarse-to-fine optical flow evaluated once per 2x2 pixel quad (shared memory).
+    if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u) {
+        vec2 best_mv = vec2(0.0);
+        if (in_bounds) {
+            vec2 quv = clamp((vec2(pos) + 1.0) * inv_sz, vec2(0.0), vec2(1.0));
+            float qdiff = length(texture(uCur, quv).rgb - texture(uPrev, quv).rgb);
+            if (qdiff >= 0.012) {
+                float best_cost = patch_cost(quv, best_mv, inv_sz);
+                float st0 = 10.0 * pc.flow_scale;
+                if (st0 >= 0.25) {
+                    vec2 base = best_mv;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) continue;
+                            vec2 cand = base + vec2(float(dx), float(dy)) * st0;
+                            float cost = patch_cost(quv, cand, inv_sz);
+                            if (cost < best_cost) {
+                                best_cost = cost;
+                                best_mv = cand;
+                            }
+                        }
+                    }
+                }
+                const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+                float refine[2] = float[2](4.0 * pc.flow_scale, 1.5 * pc.flow_scale);
+                for (int lvl = 0; lvl < 2; lvl++) {
+                    float st = refine[lvl];
+                    if (st < 0.25) continue;
+                    vec2 base = best_mv;
+                    for (int k = 0; k < 4; k++) {
+                        vec2 cand = base + dirs[k] * st;
+                        float cost = patch_cost(quv, cand, inv_sz);
+                        if (cost < best_cost) {
+                            best_cost = cost;
+                            best_mv = cand;
+                        }
+                    }
+                }
+            }
+        }
+        s_mv[lid.y >> 1][lid.x >> 1] = best_mv;
+    }
+    barrier();
+
+    if (!in_bounds) return;
+
+    // Static / HUD pixel zeroing so scoreboards and crisp 2D UI never smear under temporal reprojection.
+    vec3 cPrev = texture(uPrev, uv).rgb;
+    vec3 cCur = texture(uCur, uv).rgb;
+    float d0 = length(cCur - cPrev);
+    if (d0 < 0.015) {
+        imageStore(uMv, ivec2(pos), vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 mv = s_mv[lid.y >> 1][lid.x >> 1];
+    // Verify match quality before emitting motion vector; fall back to zero on disocclusions.
+    vec3 matched = texture(uPrev, clamp(uv + mv * inv_sz, vec2(0.0), vec2(1.0))).rgb;
+    if (length(matched - cCur) > d0 * 0.95 + 0.02) {
+        mv = vec2(0.0);
+    }
+    imageStore(uMv, ivec2(pos), vec4(mv.x, mv.y, 0.0, 0.0));
+}

@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. 0.3.5)"
+        description: "Release version label (e.g. 0.4.0)"
         required: true
-        default: "0.3.5"
+        default: "0.4.0"
       attach_release:
-        description: "Existing GitHub Release tag to attach the AppImage(s) to (e.g. 0.3.5)"
+        description: "Existing GitHub Release tag to attach the AppImage(s) to (e.g. 0.4.0)"
         required: false
-        default: "0.3.5"
+        default: "0.4.0"
 
 permissions:
   contents: write

@@ -66,6 +66,7 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 }
 
 static void shader_free(GfxShader *s) {
+    if (s->cs_variant) shader_free(s->cs_variant);
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
     free(s->spirv), free(s->reflection), free(s->spec), free(s);
 }
@@ -123,11 +124,127 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
     return i == n;
 }
 
-// ---- MKW: SPIR-V prepared before the game runs (tools/shaders/translate.py)
-// <game dir>/spirv/<key>.spv and .res.json, key = nvn2_program_key(control, code): every program the game ships was
-// translated offline, so play never translates. MKW_SPIRV names another directory.
+// ---- MKW: SPIR-V prepared before the game runs (tools/shaders/translate.py or st-recomp mkw-shaders)
+// <game dir>/spirv/<key>.spv and .res.json (or folded into <game dir>/spirv/shader-cache.pack, TKSPACK1 format),
+// key = nvn2_program_key(control, code): every program the game ships was translated offline, so play never translates.
+// MKW_SPIRV names another directory.
 static char prepared_dir[PATH_CAP];
 _Static_assert(CFG_GAME_DIR_MAX + 256 <= PATH_CAP, "game directory must leave room for derived shader paths");
+
+// ---- cache pack (<prepared_dir>/shader-cache.pack, TKSPACK1)
+// Little-endian: "TKSPACK1", u32 count, u32 0, then count entries sorted strictly ascending by (kind, name), then data.
+// name is the 32 bytes the loose file's 64 hex digits spell. The index is read once (48 bytes an entry); data is read
+// per lookup with thread-safe positioned reads on one handle. Loose files on disk take precedence over packed entries
+// so freshly re-translated shaders always override the pack seamlessly. A pack that fails validation is ignored as a
+// whole and loose files are used.
+typedef struct {
+    uint8_t name[32];
+    uint32_t kind, size;
+    uint64_t offset;
+} PackEnt;
+_Static_assert(sizeof(PackEnt) == 48, "shader-cache.pack entry layout");
+static PlatMutex pack_lock = PLAT_MUTEX_INIT;
+static PlatFile *pack_file;
+static PackEnt *pack_ix;
+static uint32_t pack_n;
+
+static int pack_cmp(const PackEnt *a, uint32_t kind, const uint8_t name[32]) {
+    if (a->kind != kind) return a->kind < kind ? -1 : 1;
+    return memcmp(a->name, name, 32);
+}
+
+static int pack_read_at(PlatFile *h, uint64_t offset, void *out, uint32_t n) {
+    uint8_t *dst = (uint8_t *)out;
+    uint32_t done = 0;
+    while (done < n) {
+        int64_t got = plat_file_pread(h, dst + done, n - done, offset + done);
+        if (got <= 0) return 0;
+        done += (uint32_t)got;
+    }
+    return 1;
+}
+
+static void pack_open(void) {
+    char p[PATH_CAP + 32];
+    snprintf(p, sizeof p, "%s/shader-cache.pack", prepared_dir);
+    PlatFile *h = plat_file_open(p);
+    if (!h) return;
+    PlatFileId id;
+    uint8_t head[16];
+    uint32_t n = 0;
+    const char *why = NULL;
+    PackEnt *ix = NULL;
+    if (!plat_file_id(h, &id) || !pack_read_at(h, 0, head, sizeof head) || memcmp(head, "TKSPACK1", 8)) why = "header";
+    if (!why) {
+        memcpy(&n, head + 8, 4);
+        if (n > (1u << 24) || (uint64_t)n * sizeof *ix + sizeof head > id.size ||
+            !(ix = malloc((size_t)n * sizeof *ix + 1)))
+            why = "index size";
+        else if (n && !pack_read_at(h, sizeof head, ix, n * (uint32_t)sizeof *ix)) why = "index read";
+    }
+    for (uint32_t i = 0; !why && i < n; i++) {
+        if (ix[i].offset > id.size || ix[i].size > id.size - ix[i].offset) why = "entry out of bounds";
+        else if (i && pack_cmp(&ix[i - 1], ix[i].kind, ix[i].name) >= 0) why = "index order";
+    }
+    if (why) {
+        rt_log("gfx_shader: %s is not a usable cache pack (%s); reading the loose files", p, why);
+        free(ix);
+        plat_file_close(h);
+        return;
+    }
+    plat_mutex_lock(&pack_lock);
+    pack_file = h;
+    pack_ix = ix;
+    pack_n = n;
+    plat_mutex_unlock(&pack_lock);
+    rt_log("gfx_shader: cache pack %s: %u entries (%.1f MiB)", p, n, (double)id.size / (1024.0 * 1024.0));
+}
+
+// Caller holds pack_lock (shared or exclusive).
+static const PackEnt *pack_find_locked(uint32_t kind, const uint8_t name[32]) {
+    size_t lo = 0, hi = pack_n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = pack_cmp(&pack_ix[mid], kind, name);
+        if (!c) return &pack_ix[mid];
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+// A packed file as plat_file_read returns a loose one: malloc'd, NUL after the last byte; NULL when absent or empty.
+static uint8_t *pack_read(uint32_t kind, const uint8_t name[32], uint64_t *size) {
+    plat_mutex_lock_shared(&pack_lock);
+    if (!pack_n || !pack_file) {
+        plat_mutex_unlock_shared(&pack_lock);
+        return NULL;
+    }
+    const PackEnt *e = pack_find_locked(kind, name);
+    uint32_t sz = e ? e->size : 0;
+    uint64_t off = e ? e->offset : 0;
+    uint8_t *buf = sz ? malloc((size_t)sz + 1) : NULL;
+    if (!buf) {
+        plat_mutex_unlock_shared(&pack_lock);
+        return NULL;
+    }
+    int ok = pack_read_at(pack_file, off, buf, sz);
+    plat_mutex_unlock_shared(&pack_lock);
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    buf[sz] = 0;
+    *size = sz;
+    return buf;
+}
+
+static int spirv_buf_valid(const uint8_t *spv, uint64_t size) {
+    if (!spv || size < 20 || (size % 4) != 0) return 0;
+    uint32_t magic = 0;
+    memcpy(&magic, spv, 4);
+    return magic == 0x07230203u && spirv_complete((const uint32_t *)spv, size / 4);
+}
 
 static void prepared_init(void *param) {
     (void)param;
@@ -138,6 +255,7 @@ static void prepared_init(void *param) {
         snprintf(prepared_dir, sizeof prepared_dir, "%s/spirv", cfg_game_dir());
     }
     rt_log("gfx_shader: prepared SPIR-V from %s", prepared_dir);
+    pack_open();
 }
 
 static void prepared_paths(void) {
@@ -149,21 +267,32 @@ static GfxShader *prepared_load_raw(const uint8_t key[32], const uint8_t *contro
     char hex[65], p[PATH_CAP + 80];
     key_hex(key, hex);
     uint64_t spv_size = 0, res_size = 0;
+    // Check loose files on disk first so newly translated shaders always override packed entries cleanly.
     snprintf(p, sizeof p, "%s/%s.res.json", prepared_dir, hex);
     uint8_t *res = read_file(p, &res_size);
     if (!res || !reflection_valid((const char *)res, res_size)) {
         free(res);
-        return NULL;
+        res = pack_read(GFX_SHADER_PACK_RES, key, &res_size);
+        if (!res || !reflection_valid((const char *)res, res_size)) {
+            free(res);
+            return NULL;
+        }
     }
     snprintf(p, sizeof p, "%s/%s.spv", prepared_dir, hex);
     uint8_t *spv = read_file(p, &spv_size);
-    uint32_t magic = 0;
-    if (spv && spv_size >= 20) memcpy(&magic, spv, 4);
-    if (!spv || spv_size % 4 || magic != 0x07230203 || !spirv_complete((const uint32_t *)spv, spv_size / 4)) {
+    if (!spirv_buf_valid(spv, spv_size)) {
+        free(spv);
+        spv = pack_read(GFX_SHADER_PACK_SPV, key, &spv_size);
+        if (!spirv_buf_valid(spv, spv_size)) {
+            free(res), free(spv);
+            return NULL;
+        }
+    }
+    GfxShader *s = calloc(1, sizeof *s);
+    if (!s) {
         free(res), free(spv);
         return NULL;
     }
-    GfxShader *s = calloc(1, sizeof *s);
     memcpy(s->key, key, 32);
     memcpy(s->iid, key, 32);   // pipeline key records name a prepared shader by its program key (gfx_shader_load_input)
     s->spirv = (uint32_t *)spv;
@@ -197,6 +326,25 @@ const char *gfx_shader_prepared_dir(void) {
     return prepared_dir;
 }
 
+size_t gfx_shader_pack_foreach(uint32_t kind, int (*cb)(const uint8_t key[32], void *ctx), void *ctx) {
+    if (!cb) return 0;
+    prepared_paths();
+    plat_mutex_lock_shared(&pack_lock);
+    size_t lo = 0, hi = pack_n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (pack_ix[mid].kind < kind) lo = mid + 1;
+        else hi = mid;
+    }
+    size_t seen = 0;
+    for (size_t i = lo; i < pack_n && pack_ix[i].kind == kind; i++) {
+        seen++;
+        if (!cb(pack_ix[i].name, ctx)) break;
+    }
+    plat_mutex_unlock_shared(&pack_lock);
+    return seen;
+}
+
 GfxShader *gfx_shader_load_ephemeral(const uint8_t key[32]) {
     prepared_paths();
     return prepared_load_raw(key, NULL, NULL);
@@ -204,6 +352,16 @@ GfxShader *gfx_shader_load_ephemeral(const uint8_t key[32]) {
 
 void gfx_shader_free_ephemeral(GfxShader *s) {
     if (s) shader_free(s);
+}
+
+void gfx_shader_shutdown(void) {
+    plat_mutex_lock(&pack_lock);
+    if (pack_file) plat_file_close(pack_file);
+    free(pack_ix);
+    pack_file = NULL;
+    pack_ix = NULL;
+    pack_n = 0;
+    plat_mutex_unlock(&pack_lock);
 }
 
 // ---- integer vertex attributes and colour outputs (gfx_spirv_io.c)
@@ -769,23 +927,30 @@ const GfxShader *gfx_shader_cs_variant(const GfxShader *s) {
     GfxShader *m = (GfxShader *)s;
     plat_mutex_lock(&lock);
     if (!m->cs_variant) {
+        prepared_paths();
         char hex[65], p[PATH_CAP + 80];
         key_hex(s->key, hex);
         snprintf(p, sizeof p, "%s/%s.cs.spv", prepared_dir, hex);
         uint64_t n = 0;
         uint8_t *spv = read_file(p, &n);
-        uint32_t magic = 0;
-        if (spv && n >= 20) memcpy(&magic, spv, 4);
+        if (!spirv_buf_valid(spv, n)) {
+            free(spv);
+            spv = pack_read(GFX_SHADER_PACK_CS_SPV, s->key, &n);
+        }
         char *res = malloc(s->reflection_size + 1);
-        if (spv && n % 4 == 0 && magic == 0x07230203 && spirv_complete((const uint32_t *)spv, n / 4) && res) {
+        if (spirv_buf_valid(spv, n) && res) {
             GfxShader *v = calloc(1, sizeof *v);
-            memcpy(v->key, s->key, 32), memcpy(v->iid, s->iid, 32);
-            v->spirv = (uint32_t *)spv, v->words = n / 4;
-            memcpy(res, s->reflection, s->reflection_size), res[s->reflection_size] = 0;
-            v->reflection = res, v->reflection_size = s->reflection_size;
-            reflect(v);
-            v->stage = GFX_STAGE_CS, v->cs_of_mesh = 1;
-            m->cs_variant = v;
+            if (!v) {
+                free(spv), free(res);
+            } else {
+                memcpy(v->key, s->key, 32), memcpy(v->iid, s->iid, 32);
+                v->spirv = (uint32_t *)spv, v->words = n / 4;
+                memcpy(res, s->reflection, s->reflection_size), res[s->reflection_size] = 0;
+                v->reflection = res, v->reflection_size = s->reflection_size;
+                reflect(v);
+                v->stage = GFX_STAGE_CS, v->cs_of_mesh = 1;
+                m->cs_variant = v;
+            }
         } else {
             free(spv), free(res);
             rt_log("gfx_shader: no compute form of %s program %s (%s)", s->mesh_kind == GFX_MESH_TASK ? "task" : "mesh", hex, p);

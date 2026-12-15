@@ -17,6 +17,12 @@
 #include "host.h"
 #include "vk.h"
 #include "vk_defaults.h"
+#include "vk_dlssnr.h"
+#include "vk_engine_mv.h"
+#include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
+#include "vk_xess.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -91,7 +97,7 @@ static int layer_present(const char *name) {
 }
 
 static int create_instance(void) {
-    const char *ext[24];
+    const char *ext[48];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 8);
     uint32_t ni = 0;   // HDR10 swapchains (gfx_hdr.c) need the colour spaces of VK_EXT_swapchain_colorspace
     vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
@@ -99,15 +105,7 @@ static int create_instance(void) {
     vkEnumerateInstanceExtensionProperties(NULL, &ni, ie);
     if (has_ext(ie, ni, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
         g_vk.has_colorspace = 1, ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
-    vk_dlss_pre_instance(ie, ni, ext, &n_ext, 22);
-    free(ie);
-    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
-    int validate = cfg_bool("MKW_VK_VALIDATION");
-    if (validate && !layer_present(layers[0])) {
-        rt_log("vk: MKW_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
-        validate = 0;
-    }
-    if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    vk_dlss_pre_instance(ie, ni, ext, &n_ext, 42);
     uint32_t inst_ver = VK_API_VERSION_1_3;
     const char *vk14_env = cfg_get("MKW_VK14");
     int allow_vk14 = !vk14_env || !*vk14_env || atoi(vk14_env) != 0;
@@ -118,6 +116,15 @@ static int create_instance(void) {
         if (enum_ver && enum_ver(&loader_ver) == VK_SUCCESS && loader_ver >= VK_API_VERSION_1_4)
             inst_ver = VK_API_VERSION_1_4;
     }
+    vk_xess_pre_instance(ie, ni, ext, &n_ext, 46, inst_ver);
+    free(ie);
+    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
+    int validate = cfg_bool("MKW_VK_VALIDATION");
+    if (validate && !layer_present(layers[0])) {
+        rt_log("vk: MKW_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
+        validate = 0;
+    }
+    if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     g_vk.api_version = inst_ver;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Mario Kart World PC",
                              .pEngineName = "Mario Kart World PC", .apiVersion = inst_ver};
@@ -275,7 +282,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[64];   // every optional extension plus Streamline's
+    const char *ext[128];   // every optional extension plus Streamline, FSR4, XeSS, and DLSS 5 NR
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -373,6 +380,32 @@ static int create_device(void) {
         has_ll2 = 1;
         CHAIN(pid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
     }
+    // AMD Anti-Lag 2 (VK_AMD_anti_lag)
+    if (has_ext(ep, ne, "VK_AMD_anti_lag")) {
+        g_vk.has_anti_lag = 1;
+        ext[n_ext++] = "VK_AMD_anti_lag";
+    }
+#ifdef _WIN32
+    // Windows DX12 external memory/semaphore interop for Intel XeSS-FG
+    if (has_ext(ep, ne, "VK_KHR_external_memory_win32")) {
+        g_vk.has_ext_mem_win32 = 1;
+        ext[n_ext++] = "VK_KHR_external_memory_win32";
+    }
+    if (has_ext(ep, ne, "VK_KHR_external_semaphore_win32")) {
+        g_vk.has_ext_sem_win32 = 1;
+        ext[n_ext++] = "VK_KHR_external_semaphore_win32";
+    }
+#endif
+    // Record adapter LUID for Intel XeSS-FG / DX12 adapter matching
+    {
+        VkPhysicalDeviceIDProperties idp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 ip2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &idp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &ip2);
+        if (idp.deviceLUIDValid) {
+            memcpy(g_vk.device_luid, idp.deviceLUID, sizeof g_vk.device_luid);
+            g_vk.device_luid_valid = 1;
+        }
+    }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
@@ -453,20 +486,36 @@ static int create_device(void) {
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     uint32_t base_n_ext = n_ext;
+    // Optional vendor upscaler / Neural Rendering device extensions (deduplicated internally)
+    vk_fsr4_pre_device(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_pre_device(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
+    vk_xess_device_features(g_vk.instance, g_vk.phys, &c->f2.pNext);
+    vk_dlssnr_pre_device(g_vk.props.vendorID, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     uint32_t sl_queues = 0;   // THWOMP: Streamline's extensions and queues (DLSS, DLSS frame generation)
     vk_dlss_pre_device(g_vk.props.vendorID, ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext), &sl_queues);
     free(ep);
     di.enabledExtensionCount = n_ext;
-    if (sl_queues) {   // in the graphics family after ours, where it has them
-        uint32_t nfam = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, NULL);
-        VkQueueFamilyProperties fp[16];
-        if (nfam > 16) nfam = 16;
-        vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, fp);
-        uint32_t have = g_vk.gfx_family < nfam ? fp[g_vk.gfx_family].queueCount : 1;
-        if (1 + sl_queues > have) rt_log("vk: Streamline asks for %u queues, the graphics family has %u", sl_queues, have);
-        else qi[0].queueCount = 1 + sl_queues;
+    uint32_t nfam = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, NULL);
+    VkQueueFamilyProperties fp[16];
+    if (nfam > 16) nfam = 16;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, fp);
+    uint32_t have_gfx_q = g_vk.gfx_family < nfam ? fp[g_vk.gfx_family].queueCount : 1;
+    uint32_t base_gfx_q = 1;
+    if (sl_queues) {
+        if (1 + sl_queues > have_gfx_q)
+            rt_log("vk: Streamline asks for %u queues, the graphics family has %u", sl_queues, have_gfx_q);
+        else
+            base_gfx_q = 1 + sl_queues;
     }
+    // Allocate up to 3 extra dedicated queues (present, compute, acquire) for AMD Native Vulkan FSR-FG when available
+    uint32_t fg_extra_q = 0;
+    if (have_gfx_q > base_gfx_q) {
+        uint32_t avail_q = have_gfx_q - base_gfx_q;
+        fg_extra_q = avail_q > 3 ? 3 : avail_q;
+        if (base_gfx_q + fg_extra_q > 16) fg_extra_q = 16 - base_gfx_q;
+    }
+    qi[0].queueCount = base_gfx_q + fg_extra_q;
     {
         VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 dp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
@@ -511,7 +560,23 @@ static int create_device(void) {
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
-    vk_dlss_post_device(g_vk.instance, g_vk.phys, g_vk.device, g_vk.gfx_family, qi[0].queueCount);   // THWOMP: Streamline learns the device
+    if (qi[0].queueCount > base_gfx_q) {
+        uint32_t qidx = base_gfx_q;
+        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, qidx++, &g_vk.present_queue);
+        g_vk.present_family = g_vk.gfx_family;
+        if (qidx < qi[0].queueCount) {
+            vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, qidx++, &g_vk.compute_queue);
+            g_vk.compute_family = g_vk.gfx_family;
+        }
+        if (qidx < qi[0].queueCount) {
+            vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, qidx++, &g_vk.acquire_queue);
+            g_vk.acquire_family = g_vk.gfx_family;
+        }
+    }
+    vk_dlss_post_device(g_vk.instance, g_vk.phys, g_vk.device, g_vk.gfx_family, base_gfx_q);   // THWOMP: Streamline learns the device
+    vk_fsr4_post_device(g_vk.phys, g_vk.device);
+    vk_fsr_fg_post_device(g_vk.phys, g_vk.device);
+    vk_xess_post_device(g_vk.instance, g_vk.phys, g_vk.device);
 
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &emh};
@@ -677,6 +742,12 @@ static void destroy_all(void) {
     vk_tex_pool_stop();
     vk_sparse_shutdown();
     vk_dlss_shutdown(&g_vk);
+    if (g_vk.device) vk_dlssnr_shutdown(&g_vk);
+    if (g_vk.device) vk_engine_mv_shutdown(&g_vk);
+    if (g_vk.device) vk_fsr_fg_release();
+    if (g_vk.device) vk_fsr4_shutdown(&g_vk);
+    if (g_vk.device) vk_xess_shutdown(&g_vk);
+    if (g_vk.device) vk_xefg_shutdown(&g_vk);
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
     if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);
     if (g_vk.messenger) {

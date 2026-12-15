@@ -21,6 +21,11 @@ extern "C" {
 #include "sysinfo.h"
 #include "ui/menu/menu.h"
 #include "ui_text.h"
+#include "vk_dlssnr.h"
+#include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
+#include "vk_xess.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 }
 
@@ -31,7 +36,9 @@ static int g_gpu_n = -1;   // -1: not listed yet
 static bool g_gpu_nvidia[MAX_GPUS];   // THWOMP: vendor 0x10de (the start screen gates Reflex on it)
 extern "C" struct VkCtx *vk_ctx(void);
 extern "C" int vk_reflex_supported(void);
+extern "C" int vk_antilag2_supported(void);
 extern "C" int vk_dlss_active(void);
+extern "C" int vk_upscaler_temporal_active(void);
 extern "C" const char *vk_ctx_device_name(struct VkCtx *c);
 extern "C" int vk_dlssg_loaded(void);   // THWOMP: DLSS frame generation (gfx/vk/device/vk_dlss.c)
 extern "C" uint32_t vk_dlssg_max(void);
@@ -41,6 +48,16 @@ extern "C" int vk_dlssg_preset_driver(int *own);
 extern "C" int vk_dlssg_preset_write(int preset);
 extern "C" uint32_t vk_dlssg_driver_mult(void);
 extern "C" int gfx_window_lines(void);
+
+static bool file_beside_exe(const char *name) {
+    char exe[1024];
+    if (!plat_exe_path(exe, sizeof exe)) return false;
+    char *s = strrchr(exe, '\\'), *t = strrchr(exe, '/');
+    if (t > s) s = t;
+    if (!s || (size_t)(s - exe) + strlen(name) + 2 >= sizeof exe) return false;
+    strcpy(s + 1, name);
+    return plat_file_exists(exe) != 0;
+}
 
 // The Vulkan devices in vkEnumeratePhysicalDevices order, which MKW_GPU_INDEX counts in (vk_device.c pick_device).
 void settings_list_gpus(VkInstance inst) {
@@ -172,9 +189,15 @@ static bool reflex_available(void) {
 
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
-    opt_toggle("MKW_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+    static const UiTextId fs_modes[] = {UI_MENU_FULLSCREEN_WINDOWED, UI_MENU_FULLSCREEN_FULL,
+                                        UI_MENU_FULLSCREEN_BORDERLESS};
+    opt_choice("MKW_FULLSCREEN", UI_MENU_FULLSCREEN, fs_modes, 3, UI_MENU_FULLSCREEN_DESC);
+#ifdef _WIN32
+    static const UiTextId dwm[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};
+    opt_choice("MKW_DWM_SAFE_FULLSCREEN", UI_MENU_DWM_SAFE, dwm, 3, UI_MENU_DWM_SAFE_DESC);
+#endif
     row_window_size();
-    static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
+    static const UiTextId present[] = {UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("MKW_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
     row_gpu();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
@@ -261,21 +284,11 @@ static void rows_color(void) {
     }
 }
 
-// THWOMP: the scaling to the window. NVIDIA DLSS (gfx/vk/device/vk_dlss.c) is offered on an RTX GPU with NVIDIA's
-// DLSS files beside mkw.exe; chosen, its model and quality rows follow and FSR's sharpness goes. The quality sets the
-// game's render resolution from the display's lines (DLAA all of them, Quality two thirds, Balanced 0.58, Performance
-// half, Ultra Performance a third), the nearest one the resolution row offers; the same scale picks DLSS's mode.
+// THWOMP: Multi-vendor upscaling stack (no artificial hiding): NVIDIA DLSS 4/4.5, AMD FSR 4.1.2 & FSR 3.1.6,
+// Intel XeSS 2/3, AMD FSR 1.0, NVIDIA NIS, MAKO Spatial, Bilinear, and Native Off.
 static bool dlss_offered(void) {
     static int have = -1;
-    if (have < 0) {
-        char exe[1024];
-        have = 0;
-        if (plat_exe_path(exe, sizeof exe)) {
-            char *s = strrchr(exe, '\\'), *t = strrchr(exe, '/');
-            if (t > s) s = t;
-            if (s && (size_t)(s - exe) + 20 < sizeof exe) strcpy(s + 1, "sl.interposer.dll"), have = plat_file_exists(exe);
-        }
-    }
+    if (have < 0) have = file_beside_exe("sl.interposer.dll") ? 1 : 0;
     if (!have) return false;
     const char *name = nullptr;
     if (struct VkCtx *c = vk_ctx()) name = vk_ctx_device_name(c);
@@ -287,28 +300,109 @@ static bool dlss_offered(void) {
     return name && strstr(name, "RTX");
 }
 
-static void rows_upscaler(void) {
-    bool dlss = dlss_offered();
-    const char *up = cfg_value("MKW_UPSCALER");
-    // chosen in the game but not running: Streamline and the captures start with the game
-    const char *note = dlss && !strcmp(up, "dlss") && vk_ctx() && !vk_dlss_active() ? menu_text(UI_MENU_DLSS_RESTART)
-                                                                                       : nullptr;
-    static const UiTextId names[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_DLSS};
-    opt_choice("MKW_UPSCALER", UI_MENU_UPSCALER, names, dlss ? 3 : 2, UI_MENU_UPSCALER_DESC, note);
-    if (!strcmp(up, "fsr")) opt_slider("MKW_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
-    if (!dlss || strcmp(up, "dlss")) return;
-    static const UiTextId models[] = {UI_MENU_DLSS_TRANSFORMER, UI_MENU_DLSS_TRANSFORMER2, UI_MENU_DLSS_CNN};
-    opt_choice("MKW_DLSS_MODEL", UI_MENU_DLSS_MODEL, models, 3, UI_MENU_DLSS_MODEL_DESC);
-    // the game resolution follows at the next start (romfs_res.c romfs_dlss_lines): the size it renders at, below
-    static const UiTextId qn[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_Q, UI_MENU_DLSS_BALANCED, UI_MENU_DLSS_PERF,
-                                  UI_MENU_DLSS_ULTRA};
-    static char size[32];
-    int lines = romfs_dlss_lines(cfg_value("MKW_DLSS_QUALITY"));
-    if (lines > 0) snprintf(size, sizeof size, menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)(lines * 16 / 9), (unsigned)lines);
-    opt_choice("MKW_DLSS_QUALITY", UI_MENU_DLSS_QUALITY, qn, 5, UI_MENU_DLSS_QUALITY_DESC, lines > 0 ? size : nullptr);
+static bool fsr4_offered(void) {
+    if (vk_ctx()) return vk_fsr4_available() != 0;
+#ifdef _WIN32
+    return file_beside_exe("amd_fidelityfx_loader_vk.dll") || file_beside_exe("amd_fidelityfx_upscaler_vk.dll");
+#else
+    return file_beside_exe("amd_fidelityfx_upscaler_vk.so") || file_beside_exe("bin/fsr4/libffx_vk_linux.so");
+#endif
 }
 
-static bool dlss_sets_resolution(void) { return dlss_offered() && !strcmp(cfg_value("MKW_UPSCALER"), "dlss"); }
+static bool xess_offered(void) {
+#ifdef _WIN32
+    if (vk_ctx()) return vk_xess_available() != 0;
+    return file_beside_exe("libxess.dll");
+#else
+    return false;
+#endif
+}
+
+static bool fsr_fg_offered(void) {
+#ifdef _WIN32
+    if (vk_ctx()) return vk_fsr_fg_available() != 0;
+    return file_beside_exe("amd_fidelityfx_framegeneration_vk.dll");
+#else
+    return false;
+#endif
+}
+
+static bool xefg_offered(void) {
+#ifdef _WIN32
+    if (vk_ctx()) return vk_xefg_available() != 0;
+    return file_beside_exe("libxess_fg.dll");
+#else
+    return false;
+#endif
+}
+
+static bool xell_offered(void) {
+#ifdef _WIN32
+    if (vk_ctx()) return vk_xell_available() != 0;
+    return file_beside_exe("libxell.dll");
+#else
+    return false;
+#endif
+}
+
+static bool dlssnr_file_present(void) {
+    if (vk_ctx()) return vk_dlssnr_state() != DLSSNR_NO_FILE;
+    return file_beside_exe("nvngx_dlssnr.dll");
+}
+
+static bool is_temporal_name(const char *u) {
+    return u && (!strcmp(u, "dlss") || !strcmp(u, "fsr4") || !strcmp(u, "fsr3") || !strcmp(u, "xess"));
+}
+
+static bool temporal_sets_resolution(void) {
+    const char *u = cfg_value("MKW_UPSCALER");
+    if (!strcmp(u, "dlss")) return dlss_offered();
+    if (!strcmp(u, "fsr4") || !strcmp(u, "fsr3")) return fsr4_offered();
+    if (!strcmp(u, "xess")) return xess_offered();
+    return false;
+}
+
+static void rows_upscaler(void) {
+    bool dlss = dlss_offered(), fsr4 = fsr4_offered(), xess = xess_offered();
+    const char *up = cfg_value("MKW_UPSCALER");
+    const char *vals[10], *names[10];
+    int n = 0;
+    vals[n] = "fsr";      names[n++] = menu_text(UI_MENU_UPSCALER_FSR);
+    if (fsr4 || !strcmp(up, "fsr4")) { vals[n] = "fsr4"; names[n++] = menu_text(UI_MENU_UPSCALER_FSR4); }
+    if (fsr4 || !strcmp(up, "fsr3")) { vals[n] = "fsr3"; names[n++] = menu_text(UI_MENU_UPSCALER_FSR3); }
+    if (xess || !strcmp(up, "xess")) { vals[n] = "xess"; names[n++] = menu_text(UI_MENU_UPSCALER_XESS); }
+    if (dlss || !strcmp(up, "dlss")) { vals[n] = "dlss"; names[n++] = menu_text(UI_MENU_UPSCALER_DLSS); }
+    vals[n] = "nis";      names[n++] = menu_text(UI_MENU_UPSCALER_NIS);
+    vals[n] = "mako";     names[n++] = menu_text(UI_MENU_UPSCALER_MAKO);
+    vals[n] = "bilinear"; names[n++] = menu_text(UI_MENU_UPSCALER_BILINEAR);
+    vals[n] = "off";      names[n++] = menu_text(UI_MENU_UPSCALER_OFF);
+
+    // chosen in the game but not running: Streamline / temporal MV captures start with the game
+    const char *note = nullptr;
+    if (dlss && !strcmp(up, "dlss") && vk_ctx() && !vk_dlss_active()) note = menu_text(UI_MENU_DLSS_RESTART);
+    opt_choice_list("MKW_UPSCALER", UI_MENU_UPSCALER, vals, names, n, UI_MENU_UPSCALER_DESC, -1, note);
+
+    if (!strcmp(up, "fsr") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "nis") || !strcmp(up, "mako"))
+        opt_slider("MKW_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
+
+    if (dlss && !strcmp(up, "dlss")) {
+        static const UiTextId models[] = {UI_MENU_DLSS_TRANSFORMER, UI_MENU_DLSS_TRANSFORMER2, UI_MENU_DLSS_CNN};
+        opt_choice("MKW_DLSS_MODEL", UI_MENU_DLSS_MODEL, models, 3, UI_MENU_DLSS_MODEL_DESC);
+    } else if (fsr4 && !strcmp(up, "fsr4")) {
+        static const UiTextId fmodels[] = {UI_MENU_FSR4_AUTO, UI_MENU_FSR4_LITE};
+        opt_choice("MKW_FSR4_MODEL", UI_MENU_FSR4_MODEL, fmodels, 2, UI_MENU_FSR4_MODEL_DESC);
+    }
+
+    if (temporal_sets_resolution()) {
+        // Unified 6-preset temporal scaling (Golden Rule §10): sets internal render resolution on restart
+        static const UiTextId qn[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_ULTRA_Q, UI_MENU_DLSS_Q,
+                                      UI_MENU_DLSS_BALANCED, UI_MENU_DLSS_PERF, UI_MENU_DLSS_ULTRA};
+        static char size[32];
+        int lines = romfs_dlss_lines(cfg_value("MKW_DLSS_QUALITY"));
+        if (lines > 0) snprintf(size, sizeof size, menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)(lines * 16 / 9), (unsigned)lines);
+        opt_choice("MKW_DLSS_QUALITY", UI_MENU_DLSS_QUALITY, qn, 6, UI_MENU_DLSS_QUALITY_DESC, lines > 0 ? size : nullptr);
+    }
+}
 
 // THWOMP: NVIDIA DLSS frame generation (gfx/vk/device/vk_dlss.c). Its plugin loads at start: once the game runs, what it
 // reports (loaded, the most frames); before that, or with the other type chosen, the GPU's name: an RTX 40 makes 2x, an
@@ -345,26 +439,22 @@ static int dlssg_preset_index(const char *v) {
     return 0;
 }
 
-// The Frame generation group: the type, then the chosen type's rows
+// The Frame generation group: THWOMP Optical Flow, NVIDIA DLSS-G (including cross-vendor SR!), AMD FSR-FG, Intel XeSS-FG
 static void rows_framegen(void) {
-    bool offered = dlssg_offered();
-    bool dlss_type = !strcmp(cfg_value("MKW_FRAMEGEN_TYPE"), "dlss");
+    bool offered_dlss = dlssg_offered(), offered_fsr = fsr_fg_offered(), offered_xess = xefg_offered();
+    const char *ft = cfg_value("MKW_FRAMEGEN_TYPE");
+    bool dlss_type = !strcmp(ft, "dlss"), fsr_type = !strcmp(ft, "fsr"), xess_type = !strcmp(ft, "xess");
     {
-        static const char *const vals[] = {"thwomp", "dlss"};
-        const char *names[2] = {menu_text(UI_MENU_FG_TYPE_THWOMP), menu_text(UI_MENU_FG_TYPE_DLSS)};
-        // chosen but not loaded at this start: it starts with the game
-        const char *note = dlss_type && offered && vk_ctx() && !vk_dlssg_loaded() ? menu_text(UI_MENU_DLSSG_RESTART) : nullptr;
-        if (!offered && !dlss_type) opt_disable_next(UI_MENU_DLSSG_UNSUPPORTED);
-        opt_choice_list("MKW_FRAMEGEN_TYPE", UI_MENU_FG_TYPE, vals, names, 2, UI_MENU_FG_TYPE_DESC, -1, note);
+        const char *vals[4], *names[4];
+        int n = 0;
+        vals[n] = "thwomp"; names[n++] = menu_text(UI_MENU_FG_TYPE_THWOMP);
+        if (offered_dlss || dlss_type) { vals[n] = "dlss"; names[n++] = menu_text(UI_MENU_FG_TYPE_DLSS); }
+        if (offered_fsr || fsr_type)   { vals[n] = "fsr";  names[n++] = menu_text(UI_MENU_FG_TYPE_FSR); }
+        if (offered_xess || xess_type) { vals[n] = "xess"; names[n++] = menu_text(UI_MENU_FG_TYPE_XESS); }
+        const char *note = dlss_type && offered_dlss && vk_ctx() && !vk_dlssg_loaded() ? menu_text(UI_MENU_DLSSG_RESTART) : nullptr;
+        opt_choice_list("MKW_FRAMEGEN_TYPE", UI_MENU_FG_TYPE, vals, names, n, UI_MENU_FG_TYPE_DESC, -1, note);
     }
-    if (!dlss_type || !offered) {   // frames made between the game's (gfx/vk/device/vk_framegen.c), live
-        static const char *const vals[] = {"off", "auto", "2", "3", "4"};
-        const char *names[5] = {menu_text(UI_MENU_PERF_OFF), menu_text(UI_MENU_FPS_AUTO), "2x", "3x", "4x"};
-        opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, 5, UI_MENU_FRAMEGEN_DESC);
-        opt_text(UI_MENU_FG_THWOMP);
-        return;
-    }
-    {   // the multiplier, live; NVIDIA Fixed FG Mode offers 2x–6x including 5x (driver override list)
+    if (dlss_type && offered_dlss) {
         static const char *const vals[] = {"off", "2", "3", "4", "5", "6"};
         const char *names[6] = {menu_text(UI_MENU_PERF_OFF), "2x", "3x", "4x", "5x", "6x"};
         unsigned mx = dlssg_max();
@@ -374,20 +464,69 @@ static void rows_framegen(void) {
         uint32_t drv = vk_dlssg_driver_mult();
         if (drv) snprintf(note, sizeof note, menu_text(UI_MENU_DLSSG_BY_DRIVER), (unsigned)drv);
         else snprintf(note, sizeof note, menu_text(UI_MENU_DLSSG_MAX), shown_max);
-        if (strcmp(cfg_value("MKW_UPSCALER"), "dlss")) opt_disable_next(UI_MENU_DLSSG_NEEDS_DLSS);
         opt_choice_list("MKW_DLSSG", UI_MENU_DLSSG, vals, names, n, UI_MENU_DLSSG_DESC, -1, note);
+        {
+            const char *pnames[4];
+            for (int i = 0; i < 4; i++) pnames[i] = menu_text(dlssg_preset_names[i]);
+            static char pnote[96];
+            int own = 0, drv_p = vk_dlssg_preset_driver(&own);
+            if (drv_p >= 0 && drv_p < 4) snprintf(pnote, sizeof pnote, menu_text(UI_MENU_DLSSG_PRESET_DRIVER), pnames[drv_p]);
+            if (opt_choice_list("MKW_DLSSG_PRESET", UI_MENU_DLSSG_PRESET, dlssg_preset_vals, pnames, 4, UI_MENU_DLSSG_PRESET_DESC,
+                                -1, drv_p >= 0 && drv_p < 4 ? pnote : nullptr))
+                vk_dlssg_preset_write(dlssg_preset_index(cfg_value("MKW_DLSSG_PRESET")));
+        }
+        opt_text(UI_MENU_FG_DLSS_ABOUT);
+        return;
     }
-    {   // the preset, written into the driver profile (in the background) when changed; read back for the note
-        const char *names[4];
-        for (int i = 0; i < 4; i++) names[i] = menu_text(dlssg_preset_names[i]);
-        static char note[96];
-        int own = 0, drv = vk_dlssg_preset_driver(&own);
-        if (drv >= 0 && drv < 4) snprintf(note, sizeof note, menu_text(UI_MENU_DLSSG_PRESET_DRIVER), names[drv]);
-        if (opt_choice_list("MKW_DLSSG_PRESET", UI_MENU_DLSSG_PRESET, dlssg_preset_vals, names, 4, UI_MENU_DLSSG_PRESET_DESC,
-                            -1, drv >= 0 && drv < 4 ? note : nullptr))
-            vk_dlssg_preset_write(dlssg_preset_index(cfg_value("MKW_DLSSG_PRESET")));
+    if (fsr_type && offered_fsr) {
+        static const char *const vals[] = {"off", "2"};
+        const char *names[2] = {menu_text(UI_MENU_PERF_OFF), "2x"};
+        const char *cur_v = cfg_value("MKW_FRAMEGEN");
+        int cur = !strcmp(cur_v, "off") ? 0 : 1;
+        opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, 2, UI_MENU_FRAMEGEN_DESC, cur);
+        opt_text(UI_MENU_FG_FSR_ABOUT);
+        return;
     }
-    opt_text(UI_MENU_FG_DLSS_ABOUT);
+    if (xess_type && offered_xess) {
+        static const char *const vals[] = {"off", "2", "3", "4"};
+        const char *names[4] = {menu_text(UI_MENU_PERF_OFF), "2x", "3x", "4x"};
+        uint32_t max_i = vk_ctx() ? vk_xefg_max_interpolations() : 3;
+        int n = max_i >= 3 ? 4 : max_i >= 2 ? 3 : 2;
+        const char *cur_v = cfg_value("MKW_FRAMEGEN");
+        int cur = !strcmp(cur_v, "off") ? 0 : !strcmp(cur_v, "4") ? 3 : !strcmp(cur_v, "3") ? 2 : 1;
+        if (cur >= n) cur = n - 1;
+        opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, n, UI_MENU_FRAMEGEN_DESC, cur);
+        opt_text(UI_MENU_FG_XESS_ABOUT);
+        return;
+    }
+    // THWOMP optical-flow frame generation (any GPU), live
+    static const char *const vals[] = {"off", "auto", "2", "3", "4"};
+    const char *names[5] = {menu_text(UI_MENU_PERF_OFF), menu_text(UI_MENU_FPS_AUTO), "2x", "3x", "4x"};
+    opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, 5, UI_MENU_FRAMEGEN_DESC);
+    opt_text(UI_MENU_FG_THWOMP);
+}
+
+static void rows_dlss5(void) {
+    bool is_rtx = dlss_offered() || !strcmp(cfg_value("MKW_DLSS5"), "on");
+    if (!is_rtx) return;
+    opt_group(UI_MENU_GROUP_DLSS5);
+    bool have_dll = dlssnr_file_present();
+    bool on = !strcmp(cfg_value("MKW_DLSS5"), "on");
+    static const UiTextId yn[] = {UI_MENU_OFF, UI_MENU_ON};
+    if (!have_dll && !on) opt_disable_next(UI_MENU_DLSS5_MISSING);
+    opt_choice("MKW_DLSS5", UI_MENU_DLSS5, yn, 2, UI_MENU_DLSS5_DESC);
+    if (!on) return;
+    {
+        static const char *const vals[] = {"auto", "1", "2", "3"};
+        const char *names[4] = {menu_text(UI_MENU_AUTO), "1", "2", "3"};
+        opt_choice_list("MKW_DLSS5_PRESET", UI_MENU_DLSS5_PRESET, vals, names, 4, UI_MENU_DLSS5_PRESET_DESC);
+    }
+    static const UiTextId styles[] = {UI_MENU_DLSS5_STYLE_DEFAULT, UI_MENU_DLSS5_STYLE_NATURAL,
+                                      UI_MENU_DLSS5_STYLE_CINEMATIC};
+    opt_choice("MKW_DLSS5_STYLE", UI_MENU_DLSS5_STYLE, styles, 3, UI_MENU_DLSS5_STYLE_DESC);
+    opt_slider("MKW_DLSS5_INTENSITY", UI_MENU_DLSS5_INTENSITY, 0, 200, UI_MENU_DLSS5_INTENSITY_DESC, 5, "%.0f %%");
+    opt_slider("MKW_DLSS5_STRUCTURE", UI_MENU_DLSS5_STRUCTURE, 0, 200, UI_MENU_DLSS5_STRUCTURE_DESC, 5, "%.0f %%");
+    opt_slider("MKW_DLSS5_TONE", UI_MENU_DLSS5_TONE, 0, 200, UI_MENU_DLSS5_TONE_DESC, 5, "%.0f %%");
 }
 
 static void tab_graphics(float scale) {
@@ -395,7 +534,7 @@ static void tab_graphics(float scale) {
     {   // the game's internal render resolution (sdk/fs/romfs_res.c), read at start
         static const char *const vals[] = {"original", "540", "720", "900", "1080", "1440", "2160"};   // 2160: issue #55
         const char *names[7] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "540p", "720p", "900p", "1080p", "1440p", "2160p"};
-        if (dlss_sets_resolution()) opt_disable_next(UI_MENU_RESOLUTION_BY_DLSS);   // THWOMP: DLSS quality sets it
+        if (temporal_sets_resolution()) opt_disable_next(UI_MENU_RESOLUTION_BY_DLSS);   // THWOMP: temporal upscaler sets it
         opt_choice_list("MKW_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 7, UI_MENU_RESOLUTION_DESC);
     }
     {   // the cameras' aspect and the output's width (core/boot/patches.c, set aspect), read at start
@@ -431,37 +570,58 @@ static void tab_graphics(float scale) {
 // THWOMP: the Advanced graphics tab: what the port adds to the game's picture (upscalers, frame generation, Reflex,
 // colour profiles), with a line on top saying what runs now (a choice that waits for a restart says so)
 static void advg_status(void) {
-    static const UiTextId qn[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_Q, UI_MENU_DLSS_BALANCED, UI_MENU_DLSS_PERF,
-                                  UI_MENU_DLSS_ULTRA};
-    static const char *const qv[] = {"dlaa", "quality", "balanced", "performance", "ultra"};
-    char up[160], fg[160], all[400];
+    static const UiTextId qn[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_ULTRA_Q, UI_MENU_DLSS_Q,
+                                  UI_MENU_DLSS_BALANCED, UI_MENU_DLSS_PERF, UI_MENU_DLSS_ULTRA};
+    static const char *const qv[] = {"dlaa", "ultra_quality", "quality", "balanced", "performance", "ultra"};
+    char up[160], fg[160], all[440];
     const char *u = cfg_value("MKW_UPSCALER");
+    int q = 2;
+    for (int i = 0; i < 6; i++)
+        if (!strcmp(cfg_value("MKW_DLSS_QUALITY"), qv[i])) q = i;
+    int lines = romfs_render_lines(), wl = gfx_window_lines();
     if (!strcmp(u, "dlss") && vk_ctx() && vk_dlss_active()) {
-        int q = 1;
-        for (int i = 0; i < 5; i++)
-            if (!strcmp(cfg_value("MKW_DLSS_QUALITY"), qv[i])) q = i;
-        int lines = romfs_render_lines(), wl = gfx_window_lines();
         snprintf(up, sizeof up, menu_text(UI_MENU_ADVG_DLSS), menu_text(qn[q]), (unsigned)(lines * 16 / 9),
                  (unsigned)lines, (unsigned)(wl * 16 / 9), (unsigned)wl);
     } else if (!strcmp(u, "dlss")) {
         snprintf(up, sizeof up, "%s", menu_text(UI_MENU_ADVG_DLSS_RESTART));
+    } else if ((!strcmp(u, "fsr4") || !strcmp(u, "fsr3")) && vk_ctx() && vk_fsr4_available()) {
+        const char *ver = vk_fsr4_version_str();
+        char label[64];
+        snprintf(label, sizeof label, "AMD FSR %s", (ver && *ver) ? ver : (!strcmp(u, "fsr3") ? "3.1" : "4"));
+        snprintf(up, sizeof up, menu_text(UI_MENU_ADVG_TEMPORAL), label, menu_text(qn[q]),
+                 (unsigned)(lines * 16 / 9), (unsigned)lines, (unsigned)(wl * 16 / 9), (unsigned)wl);
+    } else if (!strcmp(u, "xess") && vk_ctx() && vk_xess_available()) {
+        snprintf(up, sizeof up, menu_text(UI_MENU_ADVG_TEMPORAL), "Intel XeSS", menu_text(qn[q]),
+                 (unsigned)(lines * 16 / 9), (unsigned)lines, (unsigned)(wl * 16 / 9), (unsigned)wl);
+    } else if (!strcmp(u, "nis")) {
+        snprintf(up, sizeof up, "%s", menu_text(UI_MENU_ADVG_NIS));
+    } else if (!strcmp(u, "mako")) {
+        snprintf(up, sizeof up, "%s", menu_text(UI_MENU_ADVG_MAKO));
+    } else if (!strcmp(u, "off")) {
+        snprintf(up, sizeof up, "%s", menu_text(UI_MENU_ADVG_OFF));
     } else {
         snprintf(up, sizeof up, "%s", menu_text(!strcmp(u, "bilinear") ? UI_MENU_ADVG_BILINEAR : UI_MENU_ADVG_FSR));
     }
     const char *f = cfg_value("MKW_FRAMEGEN");
-    if (!strcmp(cfg_value("MKW_FRAMEGEN_TYPE"), "dlss") && dlssg_offered()) {
-        // NVIDIA DLSS FG: the multiplier set (paused while this menu is open) and the driver's preset
+    const char *ft = cfg_value("MKW_FRAMEGEN_TYPE");
+    if (!strcmp(ft, "dlss") && dlssg_offered()) {
         uint32_t frames = vk_ctx() && vk_dlssg_loaded() ? vk_dlssg_frames() : 0;
         int drv = vk_dlssg_preset_driver(nullptr);
         int p = drv >= 0 && drv < 4 ? drv : dlssg_preset_index(cfg_value("MKW_DLSSG_PRESET"));
         char m[64];
-        uint32_t dm = vk_dlssg_driver_mult();   // the NVIDIA App's fixed multiplier wins over the row's
+        uint32_t dm = vk_dlssg_driver_mult();
         if (dm && dm != frames + 1) snprintf(m, sizeof m, menu_text(UI_MENU_DLSSG_BY_DRIVER), (unsigned)dm);
         else snprintf(m, sizeof m, "%ux", (unsigned)frames + 1);
         if (!vk_ctx() || !vk_dlssg_loaded()) snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_DLSSG_RESTART));
         else if (!frames) snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_FG_OFF));
         else if (vk_dlssg_running()) snprintf(fg, sizeof fg, menu_text(UI_MENU_ADVG_DLSSG), m, menu_text(dlssg_preset_names[p]));
         else snprintf(fg, sizeof fg, menu_text(UI_MENU_ADVG_DLSSG_PAUSED), m, menu_text(dlssg_preset_names[p]));
+    } else if (!strcmp(ft, "fsr") && fsr_fg_offered()) {
+        if (!strcmp(f, "off")) snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_FG_OFF));
+        else snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_FSR_FG));
+    } else if (!strcmp(ft, "xess") && xefg_offered()) {
+        if (!strcmp(f, "off")) snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_FG_OFF));
+        else snprintf(fg, sizeof fg, menu_text(UI_MENU_ADVG_XESS_FG), vk_xefg_cfg_mult());
     } else if (!strcmp(f, "off")) snprintf(fg, sizeof fg, "%s", menu_text(UI_MENU_ADVG_FG_OFF));
     else {
         char m[32];
@@ -478,7 +638,7 @@ static void advg_status(void) {
         snprintf(rs, sizeof rs, menu_text(UI_MENU_ADVG_REFLEX), rn);
         snprintf(all + n, sizeof all - n, "  |  %s", rs);
     }
-    char line[480];
+    char line[512];
     snprintf(line, sizeof line, menu_text(UI_MENU_ADVG_NOW), all);
     opt_text_str(line);
 }
@@ -490,13 +650,22 @@ static void tab_adv_graphics(float scale) {
     rows_upscaler();
     opt_group(UI_MENU_FRAMEGEN);
     rows_framegen();
-    if (reflex_available()) {   // NVIDIA Reflex (gfx/vk/device/vk_reflex.c), NVIDIA only, live
-        opt_group(UI_MENU_GROUP_LATENCY);
+    rows_dlss5();
+    opt_group(UI_MENU_GROUP_LATENCY);
+    if (reflex_available()) {
         static const UiTextId reflex[] = {UI_MENU_PERF_OFF, UI_MENU_REFLEX_ON, UI_MENU_REFLEX_BOOST};
-        // DLSS frame generation keeps it at least on while it runs (vk_reflex.c wanted_mode)
         const char *note = vk_ctx() && vk_dlssg_frames() ? menu_text(UI_MENU_DLSSG_REFLEX_ON) : nullptr;
         opt_choice("MKW_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC, note);
     }
+    if (vk_ctx() && vk_antilag2_supported()) {
+        static const UiTextId yn[] = {UI_MENU_OFF, UI_MENU_ON};
+        opt_choice("MKW_ANTILAG2", UI_MENU_ANTILAG2, yn, 2, UI_MENU_ANTILAG2_DESC);
+    }
+    if (xell_offered()) {
+        static const UiTextId yn[] = {UI_MENU_OFF, UI_MENU_ON};
+        opt_choice("MKW_XELL", UI_MENU_XELL, yn, 2, UI_MENU_XELL_DESC);
+    }
+    opt_toggle("MKW_FRAMEWARP", UI_MENU_FRAMEWARP, UI_MENU_FRAMEWARP_DESC);
     rows_color();
     opt_end();
 }
@@ -609,9 +778,9 @@ static bool validation_layer_present(void) {
 // keys have rows too but are the player's choices, not settings: a reset left every mod disabled.
 static void reset_all(void) {
     static const char *const keep[] = {"MODS", "MODS_ACK", "MODS_PLAYED"};
-    const char *keys[128];
+    const char *keys[256];
     int n = 0;
-    for (int i = 0; n < 128 && cfg_meta_at(i); i++) {
+    for (int i = 0; n < 256 && cfg_meta_at(i); i++) {
         const char *k = cfg_meta_at(i)->key;
         bool kept = false;
         for (const char *x : keep) kept |= !strcmp(k, x);

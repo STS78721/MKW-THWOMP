@@ -1180,6 +1180,21 @@ static int hex_nibble(char c) {
     return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
 }
 
+static int warm_add_key(WarmSpirv *W, const uint8_t key[32]) {
+    if (W->n == W->cap) {
+        size_t cap = W->cap ? W->cap * 2 : 16384;
+        uint8_t (*t)[32] = realloc(W->keys, cap * 32);
+        if (!t) return 0;
+        W->keys = t, W->cap = cap;
+    }
+    memcpy(W->keys[W->n++], key, 32);
+    return 1;
+}
+
+static int warm_pack_cb(const uint8_t key[32], void *ctx) {
+    return warm_add_key((WarmSpirv *)ctx, key);
+}
+
 static int warm_list_cb(const char *name, void *ctx) {
     WarmSpirv *W = ctx;
     if (strlen(name) != 64 + 9 || strcmp(name + 64, ".res.json") != 0) return 1;
@@ -1189,14 +1204,7 @@ static int warm_list_cb(const char *name, void *ctx) {
         if (hi < 0 || lo < 0) return 1;
         key[i] = (uint8_t)(hi << 4 | lo);
     }
-    if (W->n == W->cap) {
-        size_t cap = W->cap ? W->cap * 2 : 16384;
-        uint8_t (*t)[32] = realloc(W->keys, cap * 32);
-        if (!t) return 0;
-        W->keys = t, W->cap = cap;
-    }
-    memcpy(W->keys[W->n++], key, 32);
-    return 1;
+    return warm_add_key(W, key);
 }
 
 static int64_t warm_sort_bindings(Bindings *B) {
@@ -1211,6 +1219,45 @@ static int64_t warm_sort_bindings(Bindings *B) {
         total += B->b[i].descriptorCount;
     }
     return total;
+}
+
+static void warm_compute_shader(WarmSpirv *W, const GfxShader *s) {
+    Bindings B = {0};
+    if (!add_stage(&B, s, 0)) {
+        plat_inc32(&W->failed);
+        return;
+    }
+    int64_t total = warm_sort_bindings(&B);
+    if (total < 0) {
+        plat_inc32(&W->failed);
+        return;
+    }
+    int push = !P.draw_cache && total <= (int64_t)P.max_push;
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
+                                           .bindingCount = B.n, .pBindings = B.b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout lay = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(P.device, &dci, NULL, &dsl) == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                          .setLayoutCount = 1, .pSetLayouts = &dsl};
+        if (vkCreatePipelineLayout(P.device, &lci, NULL, &lay) == VK_SUCCESS) {
+            int fs_mode = gfx_shader_first_store(s);
+            int any_ok = 0;
+            for (uint32_t f = 0; f <= (uint32_t)(fs_mode > 0 ? 2 : 0); f++) {
+                VkPipeline pipe = compute_create_in(s, lay, f, W->cache);
+                if (pipe) vkDestroyPipeline(P.device, pipe, NULL), any_ok = 1;
+            }
+            if (any_ok) plat_inc32(&W->cs_ok);
+            else plat_inc32(&W->failed);
+            vkDestroyPipelineLayout(P.device, lay, NULL);
+        } else {
+            plat_inc32(&W->failed);
+        }
+        vkDestroyDescriptorSetLayout(P.device, dsl, NULL);
+    } else {
+        plat_inc32(&W->failed);
+    }
 }
 
 static void warm_spirv_worker(void *arg) {
@@ -1281,44 +1328,11 @@ static void warm_spirv_worker(void *arg) {
                 plat_inc32(&W->failed);
             }
         } else if (stage == GFX_STAGE_CS) {
-            Bindings B = {0};
-            if (!add_stage(&B, s, 0)) {
-                plat_inc32(&W->failed);
-                gfx_shader_free_ephemeral(s);
-                continue;
-            }
-            int64_t total = warm_sort_bindings(&B);
-            if (total < 0) {
-                plat_inc32(&W->failed);
-                gfx_shader_free_ephemeral(s);
-                continue;
-            }
-            int push = !P.draw_cache && total <= (int64_t)P.max_push;
-            VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                   .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
-                                                   .bindingCount = B.n, .pBindings = B.b};
-            VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-            VkPipelineLayout lay = VK_NULL_HANDLE;
-            if (vkCreateDescriptorSetLayout(P.device, &dci, NULL, &dsl) == VK_SUCCESS) {
-                VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                                  .setLayoutCount = 1, .pSetLayouts = &dsl};
-                if (vkCreatePipelineLayout(P.device, &lci, NULL, &lay) == VK_SUCCESS) {
-                    int fs_mode = gfx_shader_first_store(s);
-                    int any_ok = 0;
-                    for (uint32_t f = 0; f <= (uint32_t)(fs_mode > 0 ? 2 : 0); f++) {
-                        VkPipeline pipe = compute_create_in(s, lay, f, W->cache);
-                        if (pipe) vkDestroyPipeline(P.device, pipe, NULL), any_ok = 1;
-                    }
-                    if (any_ok) plat_inc32(&W->cs_ok);
-                    else plat_inc32(&W->failed);
-                    vkDestroyPipelineLayout(P.device, lay, NULL);
-                } else {
-                    plat_inc32(&W->failed);
-                }
-                vkDestroyDescriptorSetLayout(P.device, dsl, NULL);
-            } else {
-                plat_inc32(&W->failed);
-            }
+            warm_compute_shader(W, s);
+        } else if (mk != GFX_MESH_NONE && vk_mesh_cs_on()) {
+            const GfxShader *cs = gfx_shader_cs_variant(s);
+            if (cs) warm_compute_shader(W, cs);
+            else plat_inc32(&W->skipped);
         } else {
             plat_inc32(&W->skipped);
         }
@@ -1334,11 +1348,22 @@ int vk_pipeline_warm_spirv(void) {
     }
     const char *dir = gfx_shader_prepared_dir();
     WarmSpirv W = {0};
-    if (!plat_file_list(dir, ".res.json", warm_list_cb, &W) || !W.n) {
+    // Enumerate packed entries first, then any loose .res.json files on disk, and deduplicate by 32-byte key.
+    gfx_shader_pack_foreach(GFX_SHADER_PACK_RES, warm_pack_cb, &W);
+    plat_file_list(dir, ".res.json", warm_list_cb, &W);
+    if (W.n > 1) {
+        qsort(W.keys, W.n, 32, id_cmp);
+        size_t u = 0;
+        for (size_t i = 0; i < W.n; i++)
+            if (!u || memcmp(W.keys[u - 1], W.keys[i], 32)) memcpy(W.keys[u++], W.keys[i], 32);
+        W.n = u;
+    }
+    if (!W.n) {
         rt_log("vk_pipeline: warm-shaders: no prepared shaders found in %s", dir);
         free(W.keys);
         vk_pipeline_shutdown();
         vk_shutdown();
+        gfx_shader_shutdown();
         return 1;
     }
     VkPipelineCacheCreateInfo cci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -1370,6 +1395,7 @@ int vk_pipeline_warm_spirv(void) {
     free(W.keys);
     vk_pipeline_shutdown();
     vk_shutdown();
+    gfx_shader_shutdown();
     return 0;
 }
 

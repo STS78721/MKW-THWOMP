@@ -129,9 +129,16 @@ static void read_cfg(void) {
     const char *e = getenv("MKW_MV_DEBUG");
     mv_debug = e ? atoi(e) : 0;
     if (mv_debug < 0 || mv_debug > 6) mv_debug = 0;
-    // DLSS (vk_dlss.cpp) needs the captures from the first frame: read at start, so switching the upscaler to DLSS
-    // in the menu takes a restart to begin capturing
-    vk_mv_armed = mv_debug > 0 || !strcmp(cfg_value("MKW_UPSCALER"), "dlss");
+    // Arm Tier-1 native engine camera/object MVs, depth, and pre-HUD capture whenever ANY temporal upscaler
+    // (DLSS, FSR 4, FSR 3.1, XeSS 2), engine-MV frame generator (DLSS-G, AMD FSR-FG, Intel XeSS-FG),
+    // DLSS 5 Neural Rendering, or Experimental Frame Warp is active.
+    const char *up = cfg_value("MKW_UPSCALER");
+    const char *fgt = cfg_value("MKW_FRAMEGEN_TYPE");
+    int want_temporal = !strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess");
+    int want_fg_mv = !strcmp(fgt, "dlss") || !strcmp(fgt, "fsr") || !strcmp(fgt, "xess");
+    int want_nr = !strcmp(cfg_value("MKW_DLSS5"), "on");
+    int want_fw = cfg_bool("MKW_FRAMEWARP");
+    vk_mv_armed = mv_debug > 0 || want_temporal || want_fg_mv || want_nr || want_fw;
     if ((e = getenv("MKW_MV_FLIPY"))) flipy = atoi(e);
     if ((e = getenv("MKW_MV_ZMODE"))) zmode = atoi(e);
     if ((e = getenv("MKW_MV_SHOT"))) {

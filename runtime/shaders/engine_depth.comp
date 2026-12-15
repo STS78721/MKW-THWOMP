@@ -1,0 +1,28 @@
+#version 450
+// SteelTemple Engine Depth Extractor (engine_depth.comp).
+// Reads the game's hardware scene depth attachment (D24S8 / D32F) and outputs Reverse-Z float depth
+// (1.0 = near, 0.0 = far) to BOTH an R32_SFLOAT storage image (for engine_mv.comp / FSR-FG / XeSS-FG)
+// and a tightly packed device-local SSBO (copied into D32_SFLOAT for Streamline DLSS / FSR 4 / XeSS).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcDepth;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D uOutR32;
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf {
+    float data[];
+} uOutBuf;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint invert;   // 1 = standard-Z -> reverse-Z (1.0 - d); 0 = already reverse-Z
+    uint pad0;
+} pc;
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= pc.width || pos.y >= pc.height) return;
+    float d = texelFetch(uSrcDepth, ivec2(pos), 0).r;
+    float d_rev = (pc.invert != 0u) ? clamp(1.0 - d, 0.0, 1.0) : clamp(d, 0.0, 1.0);
+    imageStore(uOutR32, ivec2(pos), vec4(d_rev, 0.0, 0.0, 0.0));
+    uOutBuf.data[pos.y * pc.width + pos.x] = d_rev;
+}

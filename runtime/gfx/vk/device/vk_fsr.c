@@ -1,17 +1,11 @@
-// AMD FidelityFX Super Resolution 1 on the present path (gfx_present.c present_image): when the window is larger than
-// the game's output, EASU scales the game's crop rectangle to the swapchain size and RCAS sharpens it, in place of the
-// bilinear vkCmdBlitImage. MKW_UPSCALER=fsr|bilinear picks it, MKW_SHARPNESS (0..100, 0 = no RCAS pass) sets RCAS;
-// both apply at the next frame.
+// Multi-vendor present spatial compute scalers (vk_fsr.c):
+//   - "fsr"  (default): AMD FidelityFX Super Resolution 1.0 (EASU + RCAS), plus native 1:1 RCAS when sharpness > 0.
+//   - "nis":            NVIDIA Image Scaling style directional 6-tap edge-aware scaler + adaptive sharpener.
+//   - "mako":           MAKO 4x4 sharpened-cubic reconstruction + anti-ringing + edge-contrast sharpener.
+//   - "bilinear"/"off": returns 0 so gfx_present.c uses a hardware blit (nearest for 1:1 "off", linear otherwise).
+//   - temporal fallback ("dlss"/"fsr4"/"fsr3"/"xess" when a frame bypassed temporal SR): falls back to FSR 1 EASU+RCAS.
 //
-// Per frame: EASU reads the source through a view of its own format (the same colour conversion the blit does) and
-// writes an RGBA16F image of the swapchain size; RCAS reads that and writes a second one; a 1:1 blit converts the
-// result into the swapchain image, which the caller left in TRANSFER_DST. The shaders (runtime/shaders/fsr_*.comp)
-// compute AMD's constants from the push constants. Cost: two compute passes over the swapchain size and one copy per
-// present; nothing on the game's draws.
-//
-// The source view of slot s is destroyed when slot s records again: present_image has waited for that slot's fence.
-// The two intermediate images are shared by all slots; each frame's first barrier orders it after the previous
-// frame's reads (one queue, so the barrier covers earlier submissions).
+// Returns 0 (bypass -> blit), 2 (FSR 1), 3 (NVIDIA NIS), or 4 (MAKO Spatial Scaler).
 #include "vk.h"
 
 #include <string.h>
@@ -20,22 +14,32 @@
 #include "fsr_easu_spv.h"
 #include "fsr_rcas_spv.h"
 #include "host.h"
+#include "mako_scale_spv.h"
+#include "nis_scale_spv.h"
 
 #define SLOTS 8
+
+typedef struct {
+    int32_t src_off[2];
+    int32_t src_size[2];
+    int32_t dst_size[2];
+    float sharpness;
+    float pad0;
+} SpatialPC;
 
 static struct {
     int tried, ok;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
-    VkPipeline easu, rcas;
+    VkPipeline easu, rcas, nis, mako;
     VkSampler sampler;
-    VkImage img[2];                // EASU output, RCAS output
+    VkImage img[2];                // EASU/NIS/MAKO output, RCAS output
     VmaAllocation alloc[2];
     VkImageView view[2];
-    uint32_t w, h;                 // their size
-    VkImageView src_view[SLOTS];   // the source view each slot's last frame read
-    int logged;
+    uint32_t w, h;
+    VkImageView src_view[SLOTS];
+    int logged_mode;
 } F;
 
 static VkPipeline make_pipeline(VkCtx *c, const uint32_t *code, size_t size) {
@@ -56,7 +60,7 @@ static int init(VkCtx *c) {
     F.tried = 1;
     F.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
     if (!F.push) {
-        rt_log("vk: FSR off: no VK_KHR_push_descriptor; the present scales bilinearly");
+        rt_log("vk: spatial scalers off: no VK_KHR_push_descriptor; the present scales bilinearly");
         return 0;
     }
     VkDescriptorSetLayoutBinding b[2] = {
@@ -80,10 +84,13 @@ static int init(VkCtx *c) {
         vkCreateSampler(c->device, &si, NULL, &F.sampler) != VK_SUCCESS ||
         !(F.easu = make_pipeline(c, fsr_easu_spv, sizeof fsr_easu_spv)) ||
         !(F.rcas = make_pipeline(c, fsr_rcas_spv, sizeof fsr_rcas_spv))) {
-        rt_log("vk: FSR off: its pipelines could not be created; the present scales bilinearly");
+        rt_log("vk: spatial scalers off: pipelines could not be created; the present scales bilinearly");
         return 0;
     }
-    rt_log("vk: FSR 1 (EASU + RCAS) ready for the present");
+    F.nis = make_pipeline(c, nis_scale_spv, sizeof nis_scale_spv);
+    F.mako = make_pipeline(c, mako_scale_spv, sizeof mako_scale_spv);
+    rt_log("vk: spatial scalers ready (AMD FSR 1.0%s%s)", F.nis ? " + NVIDIA NIS" : "",
+           F.mako ? " + MAKO Spatial Scaler" : "");
     return F.ok = 1;
 }
 
@@ -99,10 +106,8 @@ static void free_images(VkCtx *c) {
 
 static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     if (F.img[0] && F.w == w && F.h == h) return 1;
-    // A swapchain size change: earlier presents may still read the old images. vkDeviceWaitIdle needs every queue
-    // externally synchronized, so it holds the queue lock like a submission (totk-pc-recomp 43704c0, MIT).
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    vk_wait_device_idle(c->device);
     vk_queue_unlock();
     free_images(c);
     for (int i = 0; i < 2; i++) {
@@ -143,7 +148,7 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImage
     vkCmdPipelineBarrier2(cb, &d);
 }
 
-static void bind_pass(VkCommandBuffer cb, VkPipeline p, VkImageView in, VkImageView out, const float pc[8]) {
+static void bind_pass(VkCommandBuffer cb, VkPipeline p, VkImageView in, VkImageView out, const void *pc) {
     VkDescriptorImageInfo ii = {F.sampler, in, VK_IMAGE_LAYOUT_GENERAL}, oi = {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
@@ -158,10 +163,30 @@ static void bind_pass(VkCommandBuffer cb, VkPipeline p, VkImageView in, VkImageV
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, int dx, int dy, uint32_t dw, uint32_t dh) {
     int cw = crop[2], ch = crop[3];
-    if (strcmp(cfg_value("MKW_UPSCALER"), "fsr") || (dw <= (uint32_t)cw && dh <= (uint32_t)ch) || !fmt) return 0;
+    if (!fmt || cw <= 0 || ch <= 0 || dw == 0 || dh == 0) return 0;
+    const char *up = cfg_value("MKW_UPSCALER");
+    int mode = 0;   // 0 bypass, 2 FSR 1, 3 NIS, 4 MAKO
+    if (!strcmp(up, "fsr")) mode = 2;
+    else if (!strcmp(up, "nis")) mode = 3;
+    else if (!strcmp(up, "mako")) mode = 4;
+    else if (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess")) mode = 2;
+    else return 0;   // bilinear or off
+
+    int sharp = cfg_int("MKW_SHARPNESS");
+    if (sharp < 0) sharp = 0;
+    if (sharp > 100) sharp = 100;
+    int is_1to1 = (dw == (uint32_t)cw && dh == (uint32_t)ch);
+    // Bypass when downsampling, or when 1:1 with temporal fallback or sharpness == 0
+    if (dw < (uint32_t)cw || dh < (uint32_t)ch) return 0;
+    if (is_1to1 && (strcmp(up, "fsr") && strcmp(up, "nis") && strcmp(up, "mako"))) return 0;
+    if (is_1to1 && sharp <= 0) return 0;
+
     VkCtx *c = vk_ctx();
     if (!F.tried) init(c);
     if (!F.ok || !ensure_images(c, dw, dh)) return 0;
+    if (mode == 3 && !F.nis) mode = 2;
+    if (mode == 4 && !F.mako) mode = 2;
+
     slot %= SLOTS;
     if (F.src_view[slot]) vkDestroyImageView(c->device, F.src_view[slot], NULL);
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
@@ -173,37 +198,56 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
         F.src_view[slot] = VK_NULL_HANDLE;
         return 0;
     }
-    int sharp = cfg_int("MKW_SHARPNESS");
-    if (sharp < 0) sharp = 0;
-    if (sharp > 100) sharp = 100;
-    if (!F.logged) {
-        F.logged = 1;
-        rt_log("vk: FSR upscales %dx%d to %ux%u (sharpness %d)", cw, ch, dw, dh, sharp);
+    if (F.logged_mode != mode) {
+        F.logged_mode = mode;
+        rt_log("vk: %s %s %dx%d to %ux%u (sharpness %d%%)",
+               mode == 3 ? "NVIDIA NIS" : mode == 4 ? "MAKO Spatial Scaler" : "AMD FSR 1.0",
+               is_1to1 ? "native sharpen" : "upscales", cw, ch, dw, dh, sharp);
     }
+
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    // the game's writes to the source become visible to the compute read; the earlier frame's reads of the
-    // intermediates finish before this frame writes them
     barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     for (int i = 0; i < 2; i++)
         barrier(cb, F.img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, CS | XF, 0, CS,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    uint32_t gx = (dw + 15) / 16, gy = (dh + 15) / 16;
-    float easu[8] = {(float)cw, (float)ch, (float)sw, (float)sh, (float)dw, (float)dh, (float)crop[0], (float)crop[1]};
-    bind_pass(cb, F.easu, F.src_view[slot], F.view[0], easu);
-    vkCmdDispatch(cb, gx, gy, 1);
+
     int last = 0;
-    if (sharp > 0) {
-        barrier(cb, F.img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
-        bind_pass(cb, F.rcas, F.view[0], F.view[1], rcas);
-        vkCmdDispatch(cb, gx, gy, 1);
-        last = 1;
+    if (mode == 3 || mode == 4) {
+        SpatialPC pc = {
+            .src_off = {crop[0], crop[1]},
+            .src_size = {cw, ch},
+            .dst_size = {(int32_t)dw, (int32_t)dh},
+            .sharpness = (float)sharp / 100.0f,
+        };
+        bind_pass(cb, mode == 3 ? F.nis : F.mako, F.src_view[slot], F.view[0], &pc);
+        vkCmdDispatch(cb, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+        last = 0;
+    } else {
+        uint32_t gx = (dw + 15u) / 16u, gy = (dh + 15u) / 16u;
+        if (is_1to1) {
+            float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
+            bind_pass(cb, F.rcas, F.src_view[slot], F.view[0], rcas);
+            vkCmdDispatch(cb, gx, gy, 1);
+            last = 0;
+        } else {
+            float easu[8] = {(float)cw, (float)ch, (float)sw, (float)sh, (float)dw, (float)dh, (float)crop[0], (float)crop[1]};
+            bind_pass(cb, F.easu, F.src_view[slot], F.view[0], easu);
+            vkCmdDispatch(cb, gx, gy, 1);
+            last = 0;
+            if (sharp > 0) {
+                barrier(cb, F.img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
+                bind_pass(cb, F.rcas, F.view[0], F.view[1], rcas);
+                vkCmdDispatch(cb, gx, gy, 1);
+                last = 1;
+            }
+        }
     }
+
     barrier(cb, F.img[last], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             XF, VK_ACCESS_2_TRANSFER_READ_BIT);
-    // later submissions that write the source wait for the compute read
     barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     VkImageBlit region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                           .srcOffsets = {{0, 0, 0}, {(int)dw, (int)dh, 1}},
@@ -211,7 +255,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
                           .dstOffsets = {{dx, dy, 0}, {dx + (int)dw, dy + (int)dh, 1}}};
     vkCmdBlitImage(cb, F.img[last], VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
                    VK_FILTER_NEAREST);
-    return 1;
+    return mode;
 }
 
 void vk_fsr_release(void) {
@@ -222,6 +266,8 @@ void vk_fsr_release(void) {
         if (F.src_view[i]) vkDestroyImageView(c->device, F.src_view[i], NULL);
     if (F.easu) vkDestroyPipeline(c->device, F.easu, NULL);
     if (F.rcas) vkDestroyPipeline(c->device, F.rcas, NULL);
+    if (F.nis) vkDestroyPipeline(c->device, F.nis, NULL);
+    if (F.mako) vkDestroyPipeline(c->device, F.mako, NULL);
     if (F.sampler) vkDestroySampler(c->device, F.sampler, NULL);
     if (F.layout) vkDestroyPipelineLayout(c->device, F.layout, NULL);
     if (F.dsl) vkDestroyDescriptorSetLayout(c->device, F.dsl, NULL);

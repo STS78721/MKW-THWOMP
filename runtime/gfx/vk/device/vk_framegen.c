@@ -361,9 +361,9 @@ static int mult_now(void) {
     return m < 1 ? 1 : m;
 }
 
-// THWOMP: off while NVIDIA DLSS frame generation is the type (vk_dlss.c): never both
+// THWOMP: only active when MKW_FRAMEGEN_TYPE is "thwomp" (never alongside DLSS-G, AMD FSR-FG, or Intel XeSS-FG)
 int vk_fg_wanted(void) {
-    return strcmp(cfg_value("MKW_FRAMEGEN"), "off") != 0 && strcmp(cfg_value("MKW_FRAMEGEN_TYPE"), "dlss") != 0;
+    return strcmp(cfg_value("MKW_FRAMEGEN"), "off") != 0 && strcmp(cfg_value("MKW_FRAMEGEN_TYPE"), "thwomp") == 0;
 }
 
 // MKW_FG_DUMP=<game frame> (checking, with MKW_FG_DUMP_DIR, default "."): from that game frame of frame generation on,

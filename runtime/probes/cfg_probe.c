@@ -137,7 +137,7 @@ int probe_cfg(void) {
     m = cfg_meta("ASYNC_PREEMPT");
     CHECK(m && EQ(m->values, "0|1|2") && !m->live, "meta: async_preempt takes 0|1|2 and needs a restart");
     m = cfg_meta("mkw_vk_present");
-    CHECK(m && EQ(m->key, "VK_PRESENT") && EQ(m->values, "mailbox|fifo|immediate") && m->live,
+    CHECK(m && EQ(m->key, "VK_PRESENT") && EQ(m->values, "fifo|mailbox|immediate") && m->live,
           "meta: prefix and case are accepted");
     m = cfg_meta("RUMBLE_STRENGTH");
     CHECK(m && EQ(m->def, "130") && EQ(m->values, "0..300"), "meta: rumble strength 130 in 0..300");
@@ -338,7 +338,7 @@ int probe_cfg(void) {
     plat_setenv("MKW_MOUSE_SENS", "");
     plat_setenv("MKW_FREE_CORES", "");
     CHECK(cfg_bool("MKW_PIPE_PREBUILD") == 1, "default: unset PIPE_PREBUILD is on");
-    CHECK(EQ(cfg_value("MKW_VK_PRESENT"), "mailbox") && cfg_int("MKW_SPLIT_DRAWS") == 64, "default: text and integer");
+    CHECK(EQ(cfg_value("MKW_VK_PRESENT"), "fifo") && cfg_int("MKW_SPLIT_DRAWS") == 64, "default: text and integer");
     plat_setenv("MKW_MOUSE_SENS", "2.5");
     CHECK(cfg_double("MKW_MOUSE_SENS") == 2.5, "double: the environment value");
     plat_setenv("MKW_MOUSE_SENS", "fast");

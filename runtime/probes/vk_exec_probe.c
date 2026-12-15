@@ -771,10 +771,21 @@ static int test_sparse_tail_zero(const GfxBackend *b) {
 
 int probe_vkexec(void) {
     main_tid = plat_thread_id();
-    // The exact colour checks need the plain picture, whatever mkw.ini says: the SDR swapchain (HDR10, MKW_HDR auto on an
-    // HDR screen, encodes them in PQ) and no performance overlay (it draws over the top right corner)
+    // The exact colour checks need the plain picture, whatever mkw.ini says: SDR, no perf overlay, neutral colour
+    // grading, no temporal upscaler/FG/Frame Warp/DLSS 5 overrides.
     plat_setenv("MKW_HDR", "off");
     plat_setenv("MKW_PERF_OVERLAY", "off");
+    plat_setenv("MKW_COLOR_PRESET", "default");
+    plat_setenv("MKW_COLOR_BRIGHTNESS", "0");
+    plat_setenv("MKW_COLOR_CONTRAST", "100");
+    plat_setenv("MKW_COLOR_SATURATION", "100");
+    plat_setenv("MKW_COLOR_GAMMA", "1");
+    plat_setenv("MKW_UPSCALER", "bilinear");
+    plat_setenv("MKW_FRAMEGEN", "off");
+    plat_setenv("MKW_FRAMEGEN_TYPE", "thwomp");
+    plat_setenv("MKW_DLSSG", "off");
+    plat_setenv("MKW_DLSS5", "off");
+    plat_setenv("MKW_FRAMEWARP", "0");
     const GfxBackend *b = &gfx_vulkan_backend;
     uint64_t heap = 0;
     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");

@@ -28,6 +28,8 @@
 #include "ui/menu/menu.h"
 #include "sl_shim.h"
 #include "vk.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "platform/platform.h"
 
 #define FRAMES (2 * VK_FG_MAX)   // slots made: frame generation blits VK_FG_MAX at once, and reusing a slot waits for
@@ -74,9 +76,14 @@ void gfx_window_closed(void) {
     plat_exit(0);
 }
 
-// MKW_FULLSCREEN=1: borderless window over the monitor. MKW_WINDOW_SIZE=<w>x<h>: client area of the window (the
-// swapchain follows the window; the game image is scaled to it).
-int gfx_cfg_fullscreen(void) { return cfg_bool("MKW_FULLSCREEN"); }
+// MKW_FULLSCREEN: 0 = windowed, 1 = fullscreen, 2 = borderless (DWM-safe). MKW_WINDOW_SIZE=<w>x<h>: client area.
+int gfx_cfg_fullscreen(void) {
+    const char *v = cfg_value("MKW_FULLSCREEN");
+    if (!v || !*v) return 0;
+    if (!strcmp(v, "2") || !strcmp(v, "borderless")) return 2;
+    if (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "on") || !strcmp(v, "yes")) return 1;
+    return 0;
+}
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;
@@ -107,7 +114,7 @@ static VkExtent2D g_sc_ext;
 // window (#140, ROG Ally on Windows at 1280x720 with a 1920x1080 panel: AMD's driver gave a 1920x1080 surface for the
 // 1280x720 window and Windows showed its top-left 1280x720, so the picture fitted to 1920x1080 was cut off).
 static VkExtent2D g_sc_vis;
-static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
+static int g_scaler;                        // the last present: 0 1:1, 1 bilinear, 2 FSR 1, 3 NIS, 4 MAKO
 static uint32_t g_sc_n;
 static VkImage g_sc_img[MAX_IMAGES];
 static VkImageView g_sc_view[MAX_IMAGES];   // colour attachment views for the menu overlay
@@ -117,19 +124,35 @@ static VkCommandBuffer g_cb[FRAMES];
 static VkFence g_fence[FRAMES];
 static VkSemaphore g_acquire[FRAMES];
 static unsigned g_frame;
+static volatile uint64_t g_present_frame;   // game frame number set by vk_backend.c before present
 static int g_capture;
 static VkBuffer g_cap_buf;
 static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
+typedef struct {
+    uint32_t idx;
+    int xefg_mode;
+    uint32_t xefg_slot;
+    uint64_t xefg_sig_val;
+    int xefg_reset;
+    float xefg_dt_ms;
+} PendingFlip;
 // The swapchain images whose blit was submitted and whose present waits, oldest first: vk_present_flip presents the
 // oldest. More than one only with frame generation (vk_present_blit_ahead).
-static uint32_t g_flip_q[MAX_IMAGES];
+static PendingFlip g_flip_q[MAX_IMAGES];
 static uint64_t g_flip_id;   // THWOMP: the present id of the next flip (vk_present_flip_id), 0 none
 static int g_flip_n;
+static int g_sc_dlssg;       // 1 when g_sc was created with Streamline DLSS-G loaded
+static int g_sc_is_fsr_fg;   // 1 when g_sc is an AMD FidelityFX FrameInterpolationSwapChainVK
+static int g_xefg_mode;      // 1 when Intel XeSS-FG DXGI swapchain owns HWND (g_sc == VK_NULL_HANDLE)
+static uint64_t g_xefg_last_ns;
+static VkExtent2D g_sc_max_ext;
+static int g_sc_built_cw, g_sc_built_ch, g_sc_mismatch_tries;
 static float g_aspect;           // gfx_aspect_set: the ultrawide output's aspect (MKW_ASPECT), 0 at 16:9
 void gfx_aspect_set(float a) { g_aspect = a; }
+void vk_present_set_frame(uint64_t frame) { __atomic_store_n(&g_present_frame, frame, __ATOMIC_RELAXED); }
 static int g_frames = 2;         // slots in use (create_swapchain): 2, FRAMES with frame generation
 static int g_ahead = 1;          // presents that may wait at once: the swapchain's images past its minimum
 
@@ -226,20 +249,26 @@ unsigned gfx_window_focus_messages(void) { return (unsigned)g_focus_msgs; }
 // swapchain at this present.
 static void window_settings_live(void) {
     static unsigned seen;
-    static int started, fg, dlssg;
+    static int started, fg, dlssg, fsrfg, xefg;
     static char present[16];   // the MKW_VK_PRESENT the swapchain was made with
     unsigned v = cfg_version();
     if (started && v == seen) return;
     seen = v;
     const char *e = cfg_value("MKW_VK_PRESENT");
-    // THWOMP: DLSS frame generation turned on or off: the swapchain through its proxy or not (vk_dlss.c)
+    // THWOMP: swapchain owner switches (THWOMP spare images / DLSS-G proxy / AMD FSR-FG / Intel XeSS-FG DXGI)
     int dg = vk_dlssg_frames() > 0;
-    if (!started || strncmp(e, present, sizeof present - 1) || fg != vk_fg_wanted() || dg != dlssg) {
+    int ffg = !dg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+    int xfg = !dg && vk_xefg_wanted() && vk_xefg_available();
+    if (!started || strncmp(e, present, sizeof present - 1) || fg != vk_fg_wanted() || dg != dlssg || ffg != fsrfg ||
+        xfg != xefg) {
         snprintf(present, sizeof present, "%s", e);
         fg = vk_fg_wanted();
         dlssg = dg;
+        fsrfg = ffg;
+        xefg = xfg;
         if (started) plat_xchg32(&g_dirty, 1);
     }
+    if (g_xefg_mode) vk_xefg_set_mult(vk_xefg_cfg_mult());
     if (started) gfx_window_apply_settings();
     started = 1;
 }
@@ -250,10 +279,13 @@ static const char *g_present_got = "";   // the MKW_VK_PRESENT value of the mode
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     const char *e = cfg_value("MKW_VK_PRESENT");
     int dlssg = vk_dlssg_frames() > 0;
-    // Honour the player's Presentation setting even with DLSS-G. Forcing immediate tore on OLEDs and fought
-    // driver G-Sync/VRR; mailbox (default) or fifo stay user choices. Streamline may warn on fifo+FG — advisory only.
+    int fsr_fg = !dlssg && vk_fsr_fg_wanted() && vk_fsr_fg_available();
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                             : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    // Notebook §8.4: under Streamline DLSS-G or AMD Native Vulkan FSR-FG, MAILBOX paces generated frames unevenly
+    // and tears once output crosses the monitor refresh ceiling; promote mailbox -> tear-free fifo, honoring
+    // immediate only when the player explicitly selects Immediate.
+    if ((dlssg || fsr_fg) && want == VK_PRESENT_MODE_MAILBOX_KHR) want = VK_PRESENT_MODE_FIFO_KHR;
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, NULL);
     VkPresentModeKHR m[16];
@@ -263,7 +295,6 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) got = want;
     // Mailbox missing (several AMD drivers): stay on plain FIFO (tear-free). Do not use FIFO_RELAXED — that shows a
     // late frame immediately and tears (map pan especially). Mailbox and Immediate remain selectable when offered.
-    // G-Sync/VRR stay player/driver controlled; this path never forces them.
     if (got != want && want == VK_PRESENT_MODE_MAILBOX_KHR)
         rt_log("gfx: mailbox not offered; using VSync (fifo)");
     const char *name = got == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : got == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo";
@@ -272,8 +303,6 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     if ((int)got != logged) {
         logged = (int)got;
         rt_log("gfx: present mode %s (MKW_VK_PRESENT=%s)", name, e);
-        if (dlssg && got == VK_PRESENT_MODE_FIFO_KHR)
-            rt_log("gfx: DLSS frame generation with VSync (fifo): Streamline may warn; mailbox or immediate if needed");
     }
     return got;
 }
@@ -310,12 +339,42 @@ static const ScFns *sc_fns(void) {
 // Queues the oldest present a blit left waiting (g_pl held).
 static void flip_one_locked(void) {
     if (!g_flip_n) return;
-    uint32_t idx = g_flip_q[0];
+    PendingFlip pf = g_flip_q[0];
     g_flip_n--;
     memmove(g_flip_q, g_flip_q + 1, (size_t)g_flip_n * sizeof *g_flip_q);
     uint64_t id = g_flip_id;
     g_flip_id = 0;
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    if (pf.xefg_mode) {
+        if (!g_xefg_mode) return;
+        const char *pe = cfg_value("MKW_VK_PRESENT");
+        int vsync_fifo = !strcmp(pe, "fifo") ? 1 : 0;
+        uint32_t fid = (uint32_t)(id ? id : (g_present_frame ? g_present_frame : g_frame));
+        if (id) vk_reflex_present(id, 0);
+        // Notify NVIDIA Streamline sl.common presentCommon() so DLSS SR + Intel XeSS-FG runs cleanly.
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 0);
+        int ok = vk_xefg_present(c, pf.xefg_slot, pf.xefg_sig_val, fid, pf.xefg_dt_ms, pf.xefg_reset, vsync_fifo);
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 1);
+        if (id) vk_reflex_present(id, 1);
+        if (!ok) plat_xchg32(&g_dirty, 1);
+        return;
+    }
     if (!g_sc) return;
+    uint32_t idx = pf.idx;
+    if (g_sc_is_fsr_fg) {
+        VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
+                               .pImageIndices = &idx};
+        if (id) vk_reflex_present(id, 0);
+        // MUST NOT hold vk_queue_lock across vk_fsr_fg_queue_present: FFX worker submits via our lock-wrapped callback.
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 0);
+        VkResult r = vk_fsr_fg_queue_present(c->gfx_queue, &pi);
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 1);
+        if (id) vk_reflex_present(id, 1);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        return;
+    }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &idx};
@@ -324,11 +383,11 @@ static void flip_one_locked(void) {
     VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
     int reflex = id && (vk_reflex_on() || vk_dlssg_reflex());
     if (reflex && !vk_dlssg_reflex()) pi.pNext = &pid;
-    if (reflex) vk_reflex_present(id, 0);
+    if (id) vk_reflex_present(id, 0);
     vk_queue_lock();
-    VkResult r = sc_fns()->present(vk_ctx()->gfx_queue, &pi);
+    VkResult r = sc_fns()->present(c->gfx_queue, &pi);
     vk_queue_unlock();
-    if (reflex) vk_reflex_present(id, 1);
+    if (id) vk_reflex_present(id, 1);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
 
@@ -347,14 +406,77 @@ static void free_capture(void) {
     g_cap_valid = 0;
 }
 
-// Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
+static void destroy_vk_swapchain_locked(VkCtx *c) {
+    if (!c || !c->device) return;
+    if (!g_sc && !g_sc_n) return;
+    vk_queue_lock();
+    vk_wait_device_idle(c->device);
+    vk_queue_unlock();
+    vk_reflex_swapchain(VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < g_sc_n; i++) {
+        vkDestroySemaphore(c->device, g_render_done[i], NULL);
+        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+        g_sc_view[i] = VK_NULL_HANDLE;
+    }
+    g_sc_n = 0;
+    if (g_sc) {
+        if (g_sc_is_fsr_fg) {
+            vk_fsr_fg_destroy_swapchain(c, g_sc);
+            g_sc_is_fsr_fg = 0;
+        } else {
+            vk_queue_lock();
+            sc_fns()->destroy(c->device, g_sc, NULL);
+            vk_queue_unlock();
+            g_sc_dlssg = 0;
+        }
+        g_sc = VK_NULL_HANDLE;
+    }
+}
+
+// Returns 1 with a usable swapchain (Vulkan, Streamline DLSS-G, AMD FSR-FG, or Intel XeSS-FG DXGI), 0 when minimised.
+// Called with g_pl held.
 static int create_swapchain(void) {
     flip_locked();   // the acquired image goes out before its swapchain is replaced
+    // Notebook §8.4.5: clear g_dirty BEFORE querying client/surface size so any resize arriving mid-build is kept.
+    plat_xchg32(&g_dirty, 0);
     VkCtx *c = vk_ctx();
-    VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
     int cw = 0, ch = 0;
     wsys_client_size(&cw, &ch);
+    g_sc_built_cw = cw;
+    g_sc_built_ch = ch;
+
+    uint32_t dg = vk_dlssg_frames();
+    int dlssg = dg > 0;
+    // 1. Intel XeSS-FG Vulkan->DX12 bridge: DXGI owns HWND cleanly (destroy any VkSwapchainKHR first).
+    if (!dlssg && vk_xefg_wanted() && vk_xefg_available()) {
+        if (cw <= 0 || ch <= 0) return 0;
+        destroy_vk_swapchain_locked(c);
+        void *hwnd = wsys_hwnd();
+        int want_mult = vk_xefg_cfg_mult();
+        const char *pe = cfg_value("MKW_VK_PRESENT");
+        int vsync_fifo = !strcmp(pe, "fifo") ? 1 : 0;
+        if (hwnd && vk_xefg_ensure(c, hwnd, (uint32_t)cw, (uint32_t)ch, want_mult, vsync_fifo)) {
+            g_xefg_mode = 1;
+            g_sc_fmt = vk_xefg_format();
+            g_sc_hdr = 0;
+            g_sc_ext = g_sc_vis = (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
+            g_sc_max_ext = (VkExtent2D){UINT32_MAX, UINT32_MAX};
+            g_frames = FRAMES;
+            g_ahead = 2;
+            free_capture();
+            __atomic_store_n(&g_present_got, vsync_fifo ? "fifo" : !strcmp(pe, "immediate") ? "immediate" : "mailbox",
+                             __ATOMIC_RELEASE);
+            return 1;
+        }
+        g_xefg_mode = 0;
+    } else if (g_xefg_mode) {
+        vk_xefg_destroy_swapchain(c);
+        g_xefg_mode = 0;
+    }
+
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
+    g_sc_max_ext = caps.maxImageExtent;
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
@@ -371,35 +493,91 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
-    // Spare images: THWOMP FG blits several at once; DLSS-G's Streamline proxy also needs room for generated presents
-    // (mailbox stalls and base FPS dips when FG multiplies past refresh with only minImageCount+1).
-    uint32_t dg = vk_dlssg_frames();
-    uint32_t spare = (vk_fg_wanted() || dg > 0) ? (uint32_t)VK_FG_MAX : 1;
+    int want_hdr = sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    int want_fsr_fg = !dlssg && !want_hdr && vk_fsr_fg_wanted() && vk_fsr_fg_available();
+
+    // Spare images: THWOMP FG blits several at once; DLSS-G & FSR-FG also need headroom for generated presents.
+    uint32_t spare = (vk_fg_wanted() || dlssg || want_fsr_fg) ? (uint32_t)VK_FG_MAX : 1;
     uint32_t count = caps.minImageCount + spare;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     g_ahead = count > caps.minImageCount ? (int)(count - caps.minImageCount) : 1;
     // Slots in use: 2 without frame generation, as before it existed, so the pacing of the present thread (its fence
     // waits) is unchanged where RADV hangs on it (#43, #50); the device is idle below, so no slot is in flight.
-    // DLSS-G: use the same deeper fence ring so Acquire/fence waits do not serialize behind a long FG present.
-    g_frames = (vk_fg_wanted() || dg > 0) ? FRAMES : 2;
+    g_frames = (vk_fg_wanted() || dlssg || want_fsr_fg) ? FRAMES : 2;
     static int warned;
-    if ((vk_fg_wanted() || dg > 0) && g_ahead < 2 && !warned++)
+    if ((vk_fg_wanted() || dlssg) && g_ahead < 2 && !warned++)
         rt_log("gfx: frame generation is on but the swapchain allows no spare image (max %u): no frames are made",
                caps.maxImageCount);
-    if (dg > 0) {
+    if (dlssg) {
         static int said_imgs;
         if (!said_imgs++)
             rt_log("gfx: DLSS frame generation swapchain %u images (min %u + %u spare)", count, caps.minImageCount,
                    count > caps.minImageCount ? count - caps.minImageCount : 0);
     }
 
+    VkPresentModeKHR pmode = pick_present_mode(c->phys);
+    VkSwapchainLatencyCreateInfoNV lci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+                                          .latencyModeEnable = VK_TRUE};
+    VkSwapchainCreateInfoKHR ci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .pNext = (!want_fsr_fg && c->has_low_latency) ? &lci : NULL,
+        .surface = g_surface, .minImageCount = count,
+        .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pmode, .clipped = VK_TRUE,
+        .oldSwapchain = VK_NULL_HANDLE};
+
+    if (g_sc_is_fsr_fg || want_fsr_fg) {
+        // 2. AMD Native Vulkan FSR-FG swapchain transition (MUST NOT hold vk_queue_lock across FFX calls).
+        destroy_vk_swapchain_locked(c);
+        if (want_fsr_fg && vk_fsr_fg_create_swapchain(c, &ci, &g_sc, &g_sc_n, g_sc_img, MAX_IMAGES)) {
+            g_sc_is_fsr_fg = 1;
+            g_sc_dlssg = 0;
+        } else {
+            vk_queue_lock();
+            if (vk_dlssg_loaded()) vk_dlssg_swapchain(dlssg);
+            g_sc_dlssg = dlssg;
+            ci.pNext = c->has_low_latency ? &lci : NULL;
+            VkResult r = sc_fns()->create(c->device, &ci, NULL, &g_sc);
+            if (r != VK_SUCCESS) {
+                rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
+                vk_queue_unlock();
+                return 0;
+            }
+            g_sc_n = 0;
+            sc_fns()->images(c->device, g_sc, &g_sc_n, NULL);
+            if (g_sc_n > MAX_IMAGES) g_sc_n = MAX_IMAGES;
+            sc_fns()->images(c->device, g_sc, &g_sc_n, g_sc_img);
+            g_sc_is_fsr_fg = 0;
+            vk_reflex_swapchain(g_sc);
+            gfx_hdr_metadata(g_sc);
+            vk_queue_unlock();
+        }
+        g_sc_fmt = sf.format;
+        g_sc_hdr = want_hdr;
+        g_sc_ext = g_sc_vis = ext;
+        if (cw > 0 && ch > 0 && ((uint32_t)cw < ext.width || (uint32_t)ch < ext.height)) {
+            g_sc_vis = (VkExtent2D){(uint32_t)cw < ext.width ? (uint32_t)cw : ext.width,
+                                    (uint32_t)ch < ext.height ? (uint32_t)ch : ext.height};
+        }
+        VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (uint32_t i = 0; i < g_sc_n; i++) {
+            vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
+        }
+        free_capture();
+        return 1;
+    }
+
+    // 3. Standard Vulkan / NVIDIA Streamline DLSS-G swapchain path.
     vk_queue_lock();
     vk_wait_device_idle(c->device);
-    // THWOMP DLSS frame generation (vk_dlss.c): loaded for the new swapchain while it makes frames, unloaded otherwise
-    // (its proxy renders off-screen); switching between the two the old swapchain goes first, not handed over
-    static int g_sc_dlssg;
-    int dlssg = vk_dlssg_frames() > 0;
     if (g_sc && dlssg != g_sc_dlssg) {
         vk_reflex_swapchain(VK_NULL_HANDLE);
         for (uint32_t i = 0; i < g_sc_n; i++) {
@@ -414,18 +592,7 @@ static int create_swapchain(void) {
     if (vk_dlssg_loaded()) vk_dlssg_swapchain(dlssg);
     g_sc_dlssg = dlssg;
     VkSwapchainKHR old = g_sc;
-    VkSwapchainCreateInfoKHR ci = {
-        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
-        .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
-        .oldSwapchain = old};
-    // THWOMP Reflex (vk_reflex.c): made in latency mode where the driver has it; MKW_REFLEX then says what it does
-    VkSwapchainLatencyCreateInfoNV lci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
-                                          .latencyModeEnable = VK_TRUE};
-    if (c->has_low_latency) ci.pNext = &lci;
+    ci.oldSwapchain = old;
     vk_reflex_swapchain(VK_NULL_HANDLE);
     VkResult r = sc_fns()->create(c->device, &ci, NULL, &g_sc);
     if (r != VK_SUCCESS) {
@@ -443,7 +610,7 @@ static int create_swapchain(void) {
     vk_reflex_swapchain(g_sc);
     gfx_hdr_metadata(g_sc);
     g_sc_fmt = sf.format;
-    g_sc_hdr = sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    g_sc_hdr = want_hdr;
     g_sc_ext = g_sc_vis = ext;
     if (cw > 0 && ch > 0 && ((uint32_t)cw < ext.width || (uint32_t)ch < ext.height)) {
         g_sc_vis = (VkExtent2D){(uint32_t)cw < ext.width ? (uint32_t)cw : ext.width,
@@ -469,7 +636,6 @@ static int create_swapchain(void) {
     }
     free_capture();
     vk_queue_unlock();
-    plat_xchg32(&g_dirty, 0);
     return 1;
 }
 
@@ -699,14 +865,15 @@ VkImage vk_present_dlss_first(VkImage src, VkFormat fmt, int w, int h, const int
     g_dlss_done = 0;
     static int mv_debug = -1;   // MKW_MV_DEBUG's picture replaces the game's in the present: DLSS stays there
     if (mv_debug < 0) mv_debug = getenv("MKW_MV_DEBUG") && atoi(getenv("MKW_MV_DEBUG")) > 0;
-    // Ahead of the blit when THWOMP FG or DLSS-G needs the upscaled picture first (not only THWOMP).
-    if (!src || mv_debug || !vk_dlss_active()) return VK_NULL_HANDLE;
+    // Ahead of the blit when THWOMP FG or DLSS-G needs the upscaled picture first (not for AMD FSR-FG / Intel XeSS-FG,
+    // which run temporal SR + vk_engine_mv + FG prepare in exact barrier order on the present command buffer).
+    if (!src || mv_debug || !vk_upscaler_temporal_active()) return VK_NULL_HANDLE;
     if (!vk_fg_wanted() && vk_dlssg_frames() == 0) return VK_NULL_HANDLE;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     VkImage out = VK_NULL_HANDLE;
     plat_rmutex_lock(&g_pl);
-    if (!g_sc || g_sc_hdr || wsys_minimized()) goto done;
+    if (!g_sc || g_sc_hdr || g_sc_is_fsr_fg || g_xefg_mode || wsys_minimized()) goto done;
     if (!g_dpool) {
         VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = c->gfx_family};
@@ -778,10 +945,23 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     plat_rmutex_lock(&g_pl);
     if (defer != 2 || g_flip_n >= g_ahead) flip_locked();   // (no more acquired images than the swapchain spares)
     if (gfx_hdr_cfg_changed()) plat_xchg32(&g_dirty, 1);   // MKW_HDR switched in the menu: HDR10 or SDR from now on
-    if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
-        if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
+    // Notebook §8.4.5: detect swapchain/window extent drift (e.g. startup fullscreen under Streamline DLSS-G) while
+    // preserving the #140 partial-surface quirk (g_sc_vis < g_sc_ext).
+    int cur_cw = 0, cur_ch = 0;
+    wsys_client_size(&cur_cw, &cur_ch);
+    uint32_t want_w = (uint32_t)cur_cw, want_h = (uint32_t)cur_ch;
+    if (g_sc_max_ext.width && want_w > g_sc_max_ext.width) want_w = g_sc_max_ext.width;
+    if (g_sc_max_ext.height && want_h > g_sc_max_ext.height) want_h = g_sc_max_ext.height;
+    int size_mismatch = (g_sc || g_xefg_mode) && cur_cw > 0 && cur_ch > 0 &&
+                        g_sc_vis.width == g_sc_ext.width && g_sc_vis.height == g_sc_ext.height &&
+                        (want_w != g_sc_ext.width || want_h != g_sc_ext.height);
+    if (!size_mismatch || cur_cw != g_sc_built_cw || cur_ch != g_sc_built_ch) g_sc_mismatch_tries = 0;
+    else if (g_sc_mismatch_tries >= 3) size_mismatch = 0;
+    if ((!g_sc && !g_xefg_mode) || plat_cas32(&g_dirty, 0, 0) || size_mismatch) {
+        if (size_mismatch) g_sc_mismatch_tries++;
+        if (!wsys_minimized() && !create_swapchain() && !g_sc && !g_xefg_mode) goto out;
     }
-    if (wsys_minimized() || !g_sc) goto out;
+    if (wsys_minimized() || (!g_sc && !g_xefg_mode)) goto out;
     if (!g_capture && turbo_drop_present(kern_now_ns())) goto out;   // turbo: the window shows at most 60 a second
 
     unsigned slot = g_frame % g_frames;
@@ -790,22 +970,43 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         goto out;
     }
     uint32_t idx = 0;
-    VkResult r = sc_fns()->acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        plat_xchg32(&g_dirty, 1);
-        if (!create_swapchain()) goto out;
-        r = sc_fns()->acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-    }
-    static int acquire_fails;   // in a row: a timeout or a failure that keeps coming means the swapchain went bad
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {             // lost, not ready: skip the frame
-        if (++acquire_fails == 3) {
-            rt_log("gfx: three acquires failed in a row (%d): making the swapchain again", (int)r);
+    uint32_t xf_slot = 0;
+    VkImage dst = VK_NULL_HANDLE;
+    VkImageView dst_view = VK_NULL_HANDLE;
+    VkSemaphore xf_wait_sem = VK_NULL_HANDLE, xf_sig_sem = VK_NULL_HANDLE;
+    uint64_t xf_wait_val = 0, xf_sig_val = 0;
+    int xf_was_rel = 0, xf_reset = 0;
+    VkResult r = VK_SUCCESS;
+    if (g_xefg_mode) {
+        if (!vk_xefg_begin_frame(c, &xf_slot, &dst, &dst_view, &xf_wait_sem, &xf_wait_val, &xf_sig_sem, &xf_sig_val,
+                                 &xf_was_rel)) {
             plat_xchg32(&g_dirty, 1);
+            goto out;
         }
-        goto out;
+    } else {
+        r = g_sc_is_fsr_fg
+                ? vk_fsr_fg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx)
+                : sc_fns()->acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            plat_xchg32(&g_dirty, 1);
+            if (!create_swapchain() || g_xefg_mode) goto out;
+            r = g_sc_is_fsr_fg
+                    ? vk_fsr_fg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx)
+                    : sc_fns()->acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        }
+        static int acquire_fails;   // in a row: a timeout or a failure that keeps coming means the swapchain went bad
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {             // lost, not ready: skip the frame
+            if (++acquire_fails == 3) {
+                rt_log("gfx: three acquires failed in a row (%d): making the swapchain again", (int)r);
+                plat_xchg32(&g_dirty, 1);
+            }
+            goto out;
+        }
+        acquire_fails = 0;
+        if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        dst = g_sc_img[idx];
+        dst_view = g_sc_view[idx];
     }
-    acquire_fails = 0;
-    if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
@@ -827,7 +1028,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue,
                      g_sc_hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width,
                      g_sc_ext.height, cw, ch, g_scaler};
-    int overlay = src && g_sc_view[idx] &&
+    int overlay = src && dst_view &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
     if (!menu_shot && __atomic_exchange_n(&g_screen_on, 0, __ATOMIC_ACQ_REL)) menu_shot = g_screen_path;
     if (!menu_shot && __atomic_load_n(&g_series_left, __ATOMIC_ACQUIRE) > 0) {
@@ -843,12 +1044,26 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
-    VkImage dst = g_sc_img[idx];
     // #43 and #50 (RADV) hung on this thread's submission with every earlier mark finished: this one says whether the
     // GPU reached it and got through the swapchain image's transition and clear
     uint32_t prep = vk_crumb_op(cb, "present: swapchain image transition", g_sc_ext.width, g_sc_ext.height);
-    sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (g_xefg_mode && xf_was_rel) {
+        VkImageMemoryBarrier2 qb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+                                    .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+                                    .dstQueueFamilyIndex = c->gfx_family,
+                                    .image = dst, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo qd = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                               .pImageMemoryBarriers = &qb};
+        vkCmdPipelineBarrier2(cb, &qd);
+    } else {
+        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
     const int rect[4] = {cx, cy, cw, ch};
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_vis.width, (int)g_sc_vis.height, to);
@@ -877,10 +1092,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (dl) src = dl, fmt = VK_FORMAT_R8G8B8A8_UNORM, w = to[2], h = to[3], prect = drect, cx = cy = 0, cw = to[2], ch = to[3];
     VkImage graded = src && general && !g_sc_hdr ? vk_color_record(cb, slot, src, fmt, prect) : VK_NULL_HANDLE;
     if (graded) src = graded, fmt = VK_FORMAT_R16G16B16A16_SFLOAT, w = cw, h = ch, prect = grect, cx = cy = 0;
-    // FSR (MKW_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
+    // Spatial scaling (FSR 1 / NIS / MAKO) when active; else bilinear / 1:1 nearest blit
     uint32_t crumb = src ? vk_crumb_op(cb, "present scaling", (uint32_t)to[2], (uint32_t)to[3]) : 0;
     int fsr = src && general && vk_fsr_record(cb, slot, src, fmt, w, h, prect, dst, to[0], to[1], (uint32_t)to[2], (uint32_t)to[3]);
-    g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
+    g_scaler = fsr ? fsr : (cw != to[2] || ch != to[3]);
     if (src && !fsr) {
         if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -888,8 +1103,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         VkImageBlit region = {
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{cx, cy, 0}, {cx + cw, cy + ch, 1}},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
+        VkFilter filt = (!strcmp(cfg_value("MKW_UPSCALER"), "off") && cw == to[2] && ch == to[3])
+                            ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
         vkCmdBlitImage(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filt);
         if (general)   // later submissions that write the source wait for the blit's read
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
@@ -900,6 +1117,19 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    // Feed clean game frame (before ImGui overlay) into Intel XeSS-FG or AMD Native Vulkan FSR-FG (Tier-1 engine MVs).
+    uint64_t pres_frame = __atomic_load_n(&g_present_frame, __ATOMIC_RELAXED);
+    if (!pres_frame) pres_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (g_xefg_mode) {
+        vk_xefg_record_mv(cb, c, dst, last, last_stage, last_write, xf_slot, g_sc_ext.width, g_sc_ext.height,
+                          src ? pres_frame : 0, &xf_reset);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
+    } else if (g_sc_is_fsr_fg && src) {
+        vk_fsr_fg_record_prepare(c, cb, dst, last, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, to, pres_frame,
+                                 overlay, menu_is_open(), 0.0f, 0);
+    }
     // On an HDR10 swapchain the menu draws into an RGBA8 image cleared to 0, then goes onto the PQ picture at paper
     // white (vk_hdr_ui.c): its sRGB bytes straight into a PQ image would put its white at 10 000 nits
     VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
@@ -909,7 +1139,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                        .imageView = menu_view ? menu_view : g_sc_view[idx],
+                                        .imageView = menu_view ? menu_view : dst_view,
                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                         .loadOp = menu_view ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
@@ -918,7 +1148,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         vkCmdBeginRendering(cb, &ri);
         menu_overlay_draw(cb);
         vkCmdEndRendering(cb);
-        if (menu_view) vk_hdr_ui_compose(cb, g_sc_view[idx], g_sc_fmt, g_sc_ext.width, g_sc_ext.height);
+        if (menu_view) vk_hdr_ui_compose(cb, dst_view, g_sc_fmt, g_sc_ext.width, g_sc_ext.height);
         last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -943,40 +1173,70 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         record_thumb(cb, dst, slot);
     }
     vk_crumb_end(cb, VK_CRUMB_OP, tail);
-    sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    if (g_xefg_mode) {
+        vk_xefg_record_release(cb, c, dst, last, last_stage, last_write, xf_slot);
+    } else if (g_sc_is_fsr_fg) {
+        // AMD FrameInterpolationSwapChainVK reads the replacement backbuffer in SHADER_READ_ONLY_OPTIMAL.
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    } else {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    }
     vkEndCommandBuffer(cb);
-    vk_dlssg_present(vk_dlssg_frames(), g_sc_hdr);   // THWOMP DLSS frame generation: on or off for this present
+    if (!g_sc_is_fsr_fg && !g_xefg_mode)
+        vk_dlssg_present(vk_dlssg_frames(), g_sc_hdr);   // THWOMP DLSS frame generation: on or off for this present
 
     VkSemaphoreSubmitInfo waits[2];
     uint32_t nw = 0;
-    waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
-                                          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    {
-        VkSemaphore isem;
-        uint64_t ival;
-        if (sl_shim_fg_inputs_take(&isem, &ival))   // 0 if dlss_first already took it
-            waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = isem,
-                                                  .value = ival, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSemaphoreSubmitInfo sig = {0};
+    if (g_xefg_mode) {
+        if (xf_wait_val > 0 && xf_wait_sem)
+            waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                                  .semaphore = xf_wait_sem, .value = xf_wait_val,
+                                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT};
+        sig = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                      .semaphore = xf_sig_sem, .value = xf_sig_val,
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    } else {
+        waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
+                                              .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        if (!g_sc_is_fsr_fg) {
+            VkSemaphore isem;
+            uint64_t ival;
+            if (sl_shim_fg_inputs_take(&isem, &ival))   // 0 if dlss_first already took it
+                waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = isem,
+                                                      .value = ival, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        }
+        sig = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     }
-    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
-                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = nw, .pWaitSemaphoreInfos = waits,
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = nw,
+                        .pWaitSemaphoreInfos = nw ? waits : NULL,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
-        g_flip_q[g_flip_n++] = idx;   // (at most g_ahead: flushed above)
+        float dt_ms = 16.67f;
+        if (g_xefg_mode) {
+            uint64_t now_ns = kern_now_ns();
+            if (g_xefg_last_ns && now_ns > g_xefg_last_ns) dt_ms = (float)((now_ns - g_xefg_last_ns) / 1e6);
+            g_xefg_last_ns = now_ns;
+        }
+        g_flip_q[g_flip_n++] = (PendingFlip){.idx = idx, .xefg_mode = g_xefg_mode, .xefg_slot = xf_slot,
+                                             .xefg_sig_val = xf_sig_val, .xefg_reset = xf_reset, .xefg_dt_ms = dt_ms};
         if (!defer) flip_locked();
     } else {
         // The fence was reset and the acquire semaphore is signaled: without a batch that waits on the one and
         // signals the other, this slot's next fence wait times out every time and the picture stays frozen
         // (NX2navi's idea). The image acquired goes unpresented, so the swapchain is made again.
         rt_log("gfx: present submit failed (%d)", (int)r);
-        VkSubmitInfo2 empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
-                               .pWaitSemaphoreInfos = waits};
+        VkSubmitInfo2 empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = g_xefg_mode ? 0u : 1u,
+                               .pWaitSemaphoreInfos = g_xefg_mode ? NULL : waits};
         vk_queue_lock();
         VkResult re = vkQueueSubmit2(c->gfx_queue, 1, &empty, g_fence[slot]);
         vk_queue_unlock();
@@ -1051,6 +1311,10 @@ void gfx_window_release_vk(void) {
         vk_wait_device_idle(c->device);
         vk_queue_unlock();
         g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
+        if (g_xefg_mode) {
+            vk_xefg_destroy_swapchain(c);
+            g_xefg_mode = 0;
+        }
         menu_vk_release();
         vk_fsr_release();
         vk_color_release();
@@ -1067,14 +1331,31 @@ void gfx_window_release_vk(void) {
             if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
             g_sc_view[i] = VK_NULL_HANDLE;
         }
+        if (g_dpool) {
+            for (int i = 0; i < DLSS_SLOTS; i++) {
+                if (g_dfence[i]) vkDestroyFence(c->device, g_dfence[i], NULL);
+                g_dfence[i] = VK_NULL_HANDLE;
+            }
+            vkDestroyCommandPool(c->device, g_dpool, NULL);
+            g_dpool = VK_NULL_HANDLE;
+        }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         vk_reflex_release();
-        if (g_sc) sc_fns()->destroy(c->device, g_sc, NULL);
+        if (g_sc) {
+            if (g_sc_is_fsr_fg) {
+                vk_fsr_fg_destroy_swapchain(c, g_sc);
+                g_sc_is_fsr_fg = 0;
+            } else {
+                sc_fns()->destroy(c->device, g_sc, NULL);
+            }
+        }
+        vk_fsr_fg_release();
         if (g_surface) {   // THWOMP: made through Streamline's proxy with DLSS frame generation: it goes the same way
             PFN_vkDestroySurfaceKHR d = (PFN_vkDestroySurfaceKHR)vk_dlss_instance_proc(c->instance, "vkDestroySurfaceKHR");
             (d ? d : vkDestroySurfaceKHR)(c->instance, g_surface, NULL);
         }
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
+        g_sc_dlssg = 0; g_sc_is_fsr_fg = 0; g_xefg_mode = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);

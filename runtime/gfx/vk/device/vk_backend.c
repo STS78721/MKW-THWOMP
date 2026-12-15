@@ -28,6 +28,8 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -61,6 +63,7 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
+        vk_present_set_frame(j.frame);
         // Frame generation (vk_framegen.c): the made frames and the game's, all blitted now, each presented below at
         // its time; the blits read only frame generation's own images, written in queue order before them
         VkImage fo[VK_FG_MAX];
@@ -95,10 +98,10 @@ static void present_main(void *arg) {
             vk_present_flip();
         }
         uint64_t target = nf ? first + (uint64_t)(nf - 1) * step : j.at;
-        // DLSS-G: one present per game frame as soon as it is ready; Streamline/Reflex pace the generated frames.
-        // Holding the flip to the 60 Hz pacer fights that and looks like duplicated/artifacted frames.
-        int dlssg_pace = !nf && vk_dlssg_frames() > 0;
-        if (!dlssg_pace) wait_until(target);
+        // Hardware FG (DLSS-G, AMD Native Vulkan FSR-FG, Intel XeSS-FG): present as soon as ready; the vendor runtime
+        // paces generated frames. Holding the flip to the 60 Hz pacer fights that and drops effective frame rate.
+        int hw_fg_pace = !nf && (vk_dlssg_frames() > 0 || vk_fsr_fg_active() || vk_xefg_active());
+        if (!hw_fg_pace) wait_until(target);
         uint64_t t1 = kern_now_ns();
         vk_present_flip_id(j.frame);
         // MKW_TRACE=present: one line per present: the host present's interval, the interval of the game's present
@@ -809,4 +812,5 @@ void vk_backend_shutdown(void) {
     vk_dump_shutdown();
     vk_mem_shutdown();
     vk_shutdown();
+    gfx_shader_shutdown();
 }

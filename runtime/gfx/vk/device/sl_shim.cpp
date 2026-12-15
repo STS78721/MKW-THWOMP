@@ -63,6 +63,11 @@ PFun_slReflexSleep *p_reflex_sleep;
 PFun_slPCLSetMarker *p_pcl_marker;
 PFN_vkGetDeviceProcAddr p_gdpa;
 PFN_vkGetInstanceProcAddr p_gipa;
+using PFn_slHookVkPresent = VkResult (*)(VkQueue, const VkPresentInfoKHR *, bool &);
+using PFn_slHookVkAfterPresent = VkResult (*)();
+PFn_slHookVkPresent p_common_vk_present;
+PFn_slHookVkAfterPresent p_common_vk_after_present;
+bool g_common_hooks_probed;
 
 void log_cb(sl::LogType type, const char *msg) {
     if (type != sl::LogType::eInfo) rt_log("streamline: %s", msg);
@@ -348,19 +353,23 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     sl::FrameToken *tok = token(f->frame_index);
     if (!tok) return 0;
 
+    // NVIDIA NGX does not implement eUltraQuality (createNGXFeature fails 0xbad00010);
+    // map ultra_quality (77% internal render res) to eMaxQuality so NGX upscales cleanly.
     static const sl::DLSSMode modes[] = {sl::DLSSMode::eDLAA, sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced,
-                                         sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance};
+                                         sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance,
+                                         sl::DLSSMode::eMaxQuality};
+    int qi = f->mode >= 0 && f->mode < 6 ? f->mode : 1;
     sl::DLSSOptions o{};
-    o.mode = modes[f->mode < 5 ? f->mode : 1];
+    o.mode = modes[qi];
     o.outputWidth = f->out_w, o.outputHeight = f->out_h;
     o.colorBuffersHDR = sl::Boolean::eFalse;   // the game's finished picture, read through sRGB: linear, within 0..1
-    // No exposure texture: auto-exposure. useAutoExposure=false without a 1x1 exposure map ghosts moving contrast.
-    o.useAutoExposure = sl::Boolean::eTrue;
+    // Disable NGX AutoExposure on SDR frames to prevent OLED VRR brightness flicker (Notebook §8.4.4).
+    o.useAutoExposure = sl::Boolean::eFalse;
     // CNN = legacy Preset F (still in the SDK; A–D removed). Transformer = K, Transformer 2 = M (L for ultra).
     sl::DLSSPreset p = f->model == 0   ? sl::DLSSPreset::ePresetF
                        : f->model == 2 ? sl::DLSSPreset::ePresetM
                                        : sl::DLSSPreset::ePresetK;
-    o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = p;
+    o.dlaaPreset = o.ultraQualityPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = p;
     o.ultraPerformancePreset = f->model == 0 ? sl::DLSSPreset::ePresetF : sl::DLSSPreset::ePresetL;
     static int fails, said_model = -1, said_mode = -1;
     sl::Result rr = p_options(vp, o);
@@ -368,14 +377,13 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
         if (fails++ < 4) rt_log("dlss: slDLSSSetOptions failed (%d)", (int)rr);
         return 0;
     }
-    if (f->model != said_model || (int)o.mode != said_mode) {
+    if (f->model != said_model || qi != said_mode) {
         static const char *models[] = {"cnn (preset F)", "transformer (preset K)", "transformer2 (preset M/L)"};
-        static const char *modes[] = {"dlaa", "quality", "balanced", "performance", "ultra"};
+        static const char *qnames[] = {"dlaa", "quality", "balanced", "performance", "ultra", "ultra_quality"};
         int mi = f->model >= 0 && f->model < 3 ? f->model : 1;
-        int qi = f->mode < 5 ? f->mode : 1;
-        rt_log("dlss: Streamline options set — model %s, quality %s, out %ux%u", models[mi], modes[qi], f->out_w,
+        rt_log("dlss: Streamline options set — model %s, quality %s, out %ux%u", models[mi], qnames[qi], f->out_w,
                f->out_h);
-        said_model = f->model, said_mode = (int)o.mode;
+        said_model = f->model, said_mode = qi;
     }
 
     sl::Constants c{};
@@ -425,11 +433,12 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     tags[nt++] = sl::ResourceTag(&in, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &ein);
     tags[nt++] = sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &eout);
     if (f->bias.image) {
+        // Tag the reactive/bias mask ONCE per VkImage: passing the same VkImage to multiple Streamline hint slots
+        // makes sl.dlss emit duplicate restore barriers (VUID-VkImageMemoryBarrier-oldLayout-01197).
+        // Preset F (CNN) consumes BiasCurrentColorHint; Transformer (K/M/L) consumes ParticleHint.
         sl::ResourceLifecycle bl = sl::ResourceLifecycle::eValidUntilEvaluate;
-        tags[nt++] = sl::ResourceTag(&bias, sl::kBufferTypeBiasCurrentColorHint, bl, &ein);   // legacy / FG compose
-        tags[nt++] = sl::ResourceTag(&bias, sl::kBufferTypeParticleHint, bl, &ein);
-        tags[nt++] = sl::ResourceTag(&bias, sl::kBufferTypeAnimatedTextureHint, bl, &ein);
-        tags[nt++] = sl::ResourceTag(&bias, sl::kBufferTypeInvalidDepthMotionHint, bl, &ein);
+        sl::BufferType bt = f->model == 0 ? sl::kBufferTypeBiasCurrentColorHint : sl::kBufferTypeParticleHint;
+        tags[nt++] = sl::ResourceTag(&bias, bt, bl, &ein);
     }
     // Backbuffer extent: pass a real subrect, or nullptr for the full swapchain — never 0x0.
     if (f->fg)
@@ -470,6 +479,57 @@ extern "C" int sl_shim_tag_fg(VkCommandBuffer cb, const SlShimFrame *f) {
     return 1;
 }
 
+extern "C" int sl_shim_tag_fg_standalone(VkCommandBuffer cb, const SlShimFrame *f) {
+    if (!(g_have & SL_SHIM_FG) || !f->fg || !f->depth.image || !f->mvec.image || !f->hudless.image || !f->ui.image)
+        return 0;
+    sl::FrameToken *tok = token(f->frame_index);
+    if (!tok) return 0;
+    sl::ViewportHandle vp{0};
+
+    sl::Constants c{};
+    fill(c.cameraViewToClip, f->view_to_clip);
+    fill(c.clipToCameraView, f->clip_to_view);
+    fill(c.clipToLensClip, f->identity);
+    fill(c.clipToPrevClip, f->clip_to_prev_clip);
+    fill(c.prevClipToClip, f->prev_clip_to_clip);
+    c.jitterOffset = {f->jitter[0], f->jitter[1]};
+    c.mvecScale = {1.0f / (float)f->in_w, 1.0f / (float)f->in_h};
+    c.cameraPinholeOffset = {0, 0};
+    c.cameraPos = {f->cam_pos[0], f->cam_pos[1], f->cam_pos[2]};
+    c.cameraUp = {f->cam_up[0], f->cam_up[1], f->cam_up[2]};
+    c.cameraRight = {f->cam_right[0], f->cam_right[1], f->cam_right[2]};
+    c.cameraFwd = {f->cam_fwd[0], f->cam_fwd[1], f->cam_fwd[2]};
+    c.cameraNear = f->near_plane, c.cameraFar = f->far_plane;
+    c.cameraFOV = f->fov, c.cameraAspectRatio = f->aspect;
+    c.motionVectorsInvalidValue = 0;
+    c.depthInverted = sl::Boolean::eFalse;
+    c.cameraMotionIncluded = sl::Boolean::eTrue;
+    c.motionVectors3D = sl::Boolean::eFalse;
+    c.reset = f->reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.orthographicProjection = f->ortho ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.motionVectorsDilated = sl::Boolean::eTrue;
+    c.motionVectorsJittered = sl::Boolean::eFalse;
+    if (p_consts(c, *tok, vp) != sl::Result::eOk) return 0;
+
+    sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec),
+                 hudless = to_sl_res(f->hudless), ui = to_sl_res(f->ui);
+    sl::Extent ein{0, 0, f->in_w, f->in_h}, eout{0, 0, f->out_w, f->out_h}, ebb{};
+    int have_ebb = to_sl_ebb(f->bb_rect, f->out_w, f->out_h, &ebb);
+    sl::ResourceTag tags[5] = {
+        sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ein),
+        sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ein),
+        sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &eout),
+        sl::ResourceTag(&ui, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eOnlyValidNow, &eout),
+        sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, have_ebb ? &ebb : nullptr)};
+    sl::Result rr = p_tag(*tok, vp, tags, 5, reinterpret_cast<sl::CommandBuffer *>(cb));
+    if (rr != sl::Result::eOk) {
+        static int fails;
+        if (fails++ < 4) rt_log("dlss: slSetTagForFrame(fg standalone) failed (%d)", (int)rr);
+        return 0;
+    }
+    return 1;
+}
+
 extern "C" void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, uint32_t out_w, uint32_t out_h,
                                       const int32_t *bb_rect) {
     if (!(g_have & SL_SHIM_FG)) return;
@@ -487,8 +547,39 @@ extern "C" void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, 
     p_tag(*tok, vp, tags, 5u, reinterpret_cast<sl::CommandBuffer *>(cb));
 }
 
+extern "C" void sl_shim_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after) {
+    if (!g_init || !p_feature_fn || InterlockedCompareExchange(&g_sl_shutting_down, 0, 0)) return;
+    if (!g_common_hooks_probed) {
+        g_common_hooks_probed = true;
+        feature_fn(p_common_vk_present, sl::kFeatureCommon, "slHookVkPresent");
+        feature_fn(p_common_vk_after_present, sl::kFeatureCommon, "slHookVkAfterPresent");
+        if (p_common_vk_present) {
+            rt_log("dlss: Streamline common present hook bound for external FG swapchain (presentCommon active)");
+        }
+    }
+    if (!after) {
+        if (p_common_vk_present) {
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            uint32_t img_idx = 0;
+            if (sc) {
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &sc;
+                pi.pImageIndices = &img_idx;
+            }
+            bool skip = false;
+            p_common_vk_present(queue, &pi, skip);
+        }
+    } else {
+        if (p_common_vk_after_present) p_common_vk_after_present();
+    }
+}
+
 extern "C" void sl_shim_shutdown(void) {
     if (!g_init || InterlockedExchange(&g_sl_shutting_down, 1)) return;
+    p_common_vk_present = nullptr;
+    p_common_vk_after_present = nullptr;
+    g_common_hooks_probed = false;
     if (p_shutdown) p_shutdown();
     g_init = false;
     g_want_fg = false;
@@ -586,10 +677,11 @@ extern "C" void sl_shim_fg_free(void) {
 
 // ---- Streamline's Reflex and PCL
 
-extern "C" int sl_shim_reflex_mode(int mode) {
+extern "C" int sl_shim_reflex_mode(int mode, uint32_t frame_limit_us) {
     if (!(g_have & SL_SHIM_REFLEX)) return 0;
     sl::ReflexOptions o{};
     o.mode = mode == 2 ? sl::ReflexMode::eLowLatencyWithBoost : mode ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff;
+    o.frameLimitUs = frame_limit_us;
     o.useMarkersToOptimize = true;
     return p_reflex_options(o) == sl::Result::eOk;
 }
@@ -854,7 +946,9 @@ PFN_vkVoidFunction sl_shim_device_proc(VkDevice, const char *) { return nullptr;
 PFN_vkVoidFunction sl_shim_instance_proc(VkInstance, const char *) { return nullptr; }
 int sl_shim_evaluate(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg(VkCommandBuffer, const SlShimFrame *) { return 0; }
+int sl_shim_tag_fg_standalone(VkCommandBuffer, const SlShimFrame *) { return 0; }
 void sl_shim_fg_clear_tags(VkCommandBuffer, uint32_t, uint32_t, uint32_t, const int32_t *) {}
+void sl_shim_notify_external_present(VkQueue, VkSwapchainKHR, int) {}
 void sl_shim_shutdown(void) {}
 int sl_shim_fg_set(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
 int sl_shim_fg_state(uint32_t *max_frames, uint32_t *status, uint32_t *presented, uint32_t *min_side) {
@@ -867,7 +961,7 @@ int sl_shim_fg_state(uint32_t *max_frames, uint32_t *status, uint32_t *presented
 int sl_shim_fg_inputs_take(VkSemaphore *, uint64_t *) { return 0; }
 void sl_shim_fg_loaded(int) {}
 void sl_shim_fg_free(void) {}
-int sl_shim_reflex_mode(int) { return 0; }
+int sl_shim_reflex_mode(int, uint32_t) { return 0; }
 int sl_shim_reflex_sleep(uint32_t) { return 0; }
 int sl_shim_pcl_marker(int, uint32_t) { return 0; }
 int sl_shim_fg_preset_read(int *own) {
